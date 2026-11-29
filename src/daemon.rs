@@ -983,7 +983,7 @@ fn press_paste(kb: &mut Option<Keyboard>, keys: PasteKeys) -> Result<(), String>
 /// `full`: the microphone's own audio, saved as Opus (`opus`, `opus_rate` in the log line; also voice data, e.g. for
 /// a voice model) + the take's log line. On a thread: encoding a long take takes a moment.
 fn save_take(t: Take, full: Option<(Vec<f32>, u32)>) {
-    let name = time_name();
+    let name = unique_name(&time_name(), &crate::root().join("recordings"));
     std::thread::spawn(move || {
         if let Err(e) = write_take(&name, &t, full) {
             eprintln!("save recording: {e}");
@@ -1007,6 +1007,23 @@ fn write_take(name: &str, t: &Take, full: Option<(Vec<f32>, u32)>) -> std::io::R
 /// Local time as YYYYMMDD-HHMMSS.
 fn time_name() -> String {
     jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S").to_string()
+}
+
+/// `base`, or `base-2`, `base-3`, ... if that name was already given out in this run or its .opus is in `dir`. Two
+/// takes saved within the same second got the same name, and the second file replaced the first one's audio (3 of
+/// 1030 takes by 2026-11-28; the log kept both lines). Names are given out here, on the caller's thread, so the
+/// files written later on their own threads can't collide.
+fn unique_name(base: &str, dir: &std::path::Path) -> String {
+    static GIVEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut name = base.to_string();
+    let mut n = 1;
+    while given.contains(&name) || dir.join(format!("{name}.opus")).exists() {
+        n += 1;
+        name = format!("{base}-{n}");
+    }
+    given.push(name.clone());
+    name
 }
 
 // ---------------------------------------------------------------- main loop
@@ -1673,5 +1690,17 @@ mod tests {
         let date = std::process::Command::new("date").arg("+%Y%m%d-%H%M").output().unwrap();
         assert!(n.starts_with(String::from_utf8_lossy(&date.stdout).trim()), "{n}");
         assert_eq!(n.len(), 15);
+    }
+
+    #[test]
+    fn unique_name_adds_a_number_when_taken() {
+        let dir = std::env::temp_dir().join(format!("dictation-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = "20991231-235959";
+        assert_eq!(super::unique_name(base, &dir), base);
+        assert_eq!(super::unique_name(base, &dir), format!("{base}-2")); // same second, same run
+        std::fs::write(dir.join("20991231-235958.opus"), b"").unwrap(); // from an earlier run
+        assert_eq!(super::unique_name("20991231-235958", &dir), "20991231-235958-2");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
