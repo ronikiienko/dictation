@@ -1720,6 +1720,23 @@ open is the kind of audio workaround ruled out.
 - Done mark: green check (text pasted or copied), dim dash (nothing recognized), red cross (copy/paste/transcription
   failed), 650 ms then the pill fades. User after the fix: "much smoother".
 
+### Recording window smooth on Linux (2026-11-29, KDE Plasma 6 Wayland, measured)
+- User: choppy on Linux ("smooth for some time, then chops"). Measured, not by eye: `DICTATION_PILL_TRACE=<file>`
+  logs each frame's draw time, the time it was drawn for, KWin's frame callbacks and when it reached the screen
+  (wp_presentation feedback, CLOCK_MONOTONIC); `DICTATION_PILL_OUTPUT=<name>` puts the pill on that screen;
+  `cargo run --release --example pill -- 8` shows it 8 s with a fake mic level (no mic, no model, the tray app untouched).
+- Causes: (1) frames on a 16 ms timer, drifting against the 16.67 ms refresh: a skipped frame every ~0.4 s. Now one
+  frame per frame callback. (2) KWin's callbacks come unevenly while frames are shown evenly: at 144 Hz two frames
+  drawn 1 ms apart were shown 7 ms apart (bars jump, then nearly stop). Now each frame is drawn for the moment it
+  will be on screen: the latest frame reported shown + one refresh per frame still on its way (a discarded frame
+  still takes a refresh: it meant a refresh with nothing new from us). Frames reach the screen 2-3 refreshes after
+  drawing (~20 ms at 144 Hz, ~33 ms at 60 Hz).
+- Prediction rules compared by replaying traces: "drawn in refresh + usual lag" failed at 60 Hz (callbacks land on the
+  refresh boundary: 54 jerks of 440); "draw time + latency" didn't fix 144 Hz; the chain above did.
+- Result, 8 s per screen (jerk = a frame's motion off by more than half a refresh): laptop eDP-1 144 Hz 2 of 1086
+  (drawing for "now": 82), monitor HDMI-A-1 60 Hz 0 of 449 (mean error 0.03 ms). Left: KWin itself skips a refresh
+  now and then (5-44 in 8 s); the pill holds one refresh there. macOS unchanged (Painter::frame = frame_at(now)).
+
 ### Open at login, permission warnings, version (2026-11-27, M1)
 - **Version**: tray menu line "Dictation <version>" above Quit, `dictation --version`; both from Cargo.toml (Info.plist
   already had it). A release is still the pushed `v*` tag; nothing checks the tag matches Cargo.toml (user: fine).

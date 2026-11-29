@@ -118,9 +118,14 @@ impl Painter {
         false
     }
 
-    /// The next frame, `scale` pixels per point.
+    /// The next frame, `scale` pixels per point, as of now.
     pub fn frame(&mut self, scale: f32) -> Option<Pixmap> {
-        let now = Instant::now();
+        self.frame_at(scale, Instant::now())
+    }
+
+    /// The frame as it should look at `now` (when it will be on screen, if known; frames drawn at uneven times but
+    /// shown at even ones would otherwise move unevenly).
+    pub fn frame_at(&mut self, scale: f32, now: Instant) -> Option<Pixmap> {
         // Steps on a fixed 50 ms grid (not "now"): frames rarely land exactly on a step, and restarting the clock at
         // the frame showed one frame without motion every step or so (the scroll stuttered). After a pause (hidden),
         // catch up at once.

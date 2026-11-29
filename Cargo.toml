@@ -116,3 +116,7 @@ path = "experiments/appicon.rs"
 [[example]]
 name = "meldump"
 path = "experiments/meldump.rs"
+
+[[example]]
+name = "pill"
+path = "experiments/pill.rs"
