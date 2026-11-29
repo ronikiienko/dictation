@@ -981,8 +981,9 @@ fn press_paste(kb: &mut Option<Keyboard>, keys: PasteKeys) -> Result<(), String>
 // ---------------------------------------------------------------- recordings (opus + one JSON line per take)
 
 /// `full`: the microphone's own audio, saved as Opus (`opus`, `opus_rate` in the log line; also voice data, e.g. for
-/// a voice model) + the take's log line. On a thread: encoding a long take takes a moment.
-fn save_take(t: Take, full: Option<(Vec<f32>, u32)>) {
+/// a voice model), and the recorded device's name (`device`: which microphone, for sorting takes by mic later)
+/// + the take's log line. On a thread: encoding a long take takes a moment.
+fn save_take(t: Take, full: Option<(Vec<f32>, u32, String)>) {
     let name = unique_name(&time_name(), &crate::root().join("recordings"));
     std::thread::spawn(move || {
         if let Err(e) = write_take(&name, &t, full) {
@@ -991,14 +992,14 @@ fn save_take(t: Take, full: Option<(Vec<f32>, u32)>) {
     });
 }
 
-fn write_take(name: &str, t: &Take, full: Option<(Vec<f32>, u32)>) -> std::io::Result<()> {
+fn write_take(name: &str, t: &Take, full: Option<(Vec<f32>, u32, String)>) -> std::io::Result<()> {
     let dir = crate::root().join("recordings");
     std::fs::create_dir_all(&dir)?;
     // Only the Opus copy (no 16 kHz wav since 2026-11-26: the opus, decoded and resampled, is what asr heard, to
     // within Opus' loss). Without the full-rate audio (shouldn't happen): the 16 kHz take itself.
-    let (x, rate) = full.unwrap_or_else(|| (t.audio.clone(), RATE as u32));
+    let (x, rate, device) = full.unwrap_or_else(|| (t.audio.clone(), RATE as u32, String::new()));
     crate::media::write_opus(&dir.join(format!("{name}.opus")), &x, rate).map_err(std::io::Error::other)?;
-    let line = serde_json::json!({"opus": format!("{name}.opus"), "opus_rate": rate,
+    let line = serde_json::json!({"opus": format!("{name}.opus"), "opus_rate": rate, "device": device,
         "seconds": (t.audio.len() as f64 / RATE as f64 * 100.0).round() / 100.0, "text": t.text, "ms": t.ms.round()});
     use std::io::Write;
     writeln!(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.jsonl"))?, "{line}")
@@ -1219,7 +1220,7 @@ async fn main_loop(
     let mut files = 0usize; // files queued in the engine (also counted in `busy`)
     let mut reading = false; // a file is being read before it's transcribed
     // Their audio at the microphone's own rate (with that rate), for the full-quality copy saved with the take.
-    let mut full: std::collections::VecDeque<(Vec<f32>, u32)> = Default::default();
+    let mut full: std::collections::VecDeque<(Vec<f32>, u32, String)> = Default::default();
     let mut downloading = false;
     let mut mem = Mem::Unloaded;
     let mut last_used = Instant::now();
@@ -1345,7 +1346,7 @@ async fn main_loop(
                         Ok(c) if c.audio.len() >= RATE / 4 => {
                             busy += 1;
                             let _ = jobs.send(Job::Transcribe(c.audio));
-                            full.push_back((c.full, c.rate));
+                            full.push_back((c.full, c.rate, c.device));
                             state = State::Transcribing;
                         }
                         Ok(_) => notice.show("Too short, skipped", "", "dialog-information").await,

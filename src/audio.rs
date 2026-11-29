@@ -87,6 +87,8 @@ pub struct Captured {
     /// Mono at the device's own rate (`rate`), for the full-quality copy of the recording.
     pub full: Vec<f32>,
     pub rate: u32,
+    /// Name of the device actually recorded (the default one resolved; "System audio" for SYSTEM_AUDIO), for the log.
+    pub device: String,
 }
 
 impl Recorder {
@@ -102,7 +104,7 @@ impl Recorder {
         let live = Arc::new(AtomicBool::new(device == SYSTEM_AUDIO));
         let (b, l) = (buf, live);
         let thread = std::thread::spawn(move || -> Result<Captured, String> {
-            let (stream, rate, channels) = match open(&device, b.clone(), l.clone()) {
+            let (stream, rate, channels, name) = match open(&device, b.clone(), l.clone()) {
                 Ok(s) => {
                     let _ = ready_tx.send(Ok(()));
                     s
@@ -129,7 +131,7 @@ impl Recorder {
             drop(stream);
             let raw = std::mem::take(&mut *b.lock().unwrap());
             let full = mono(&raw, channels);
-            Ok(Captured { audio: to_16k(&full, rate), full, rate })
+            Ok(Captured { audio: to_16k(&full, rate), full, rate, device: name })
         });
         ready_rx.recv().map_err(|_| "audio thread died".to_string())??;
         Ok(Recorder { stop: stop_tx, thread })
@@ -141,7 +143,7 @@ impl Recorder {
     }
 }
 
-fn open(device: &str, buf: Arc<Mutex<Vec<f32>>>, live: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), String> {
+fn open(device: &str, buf: Arc<Mutex<Vec<f32>>>, live: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16, String), String> {
     let host = host();
     // System audio: an input stream on the output device. cpal records it with a Core Audio process tap on macOS
     // (14.6+, asks for "System Audio Recording" permission; denied = silence, not an error), WASAPI loopback on Windows.
@@ -154,6 +156,11 @@ fn open(device: &str, buf: Arc<Mutex<Vec<f32>>>, live: Arc<AtomicBool>) -> Resul
         device.parse().ok().and_then(|id| host.device_by_id(&id)).or_else(|| host.default_input_device())
     }
     .ok_or(if system { "no output device found" } else { "no microphone found" })?;
+    let name = if system {
+        "System audio".to_string()
+    } else {
+        dev.description().map(|d| d.name().to_string()).unwrap_or_default()
+    };
     let err = |e: cpal::Error| eprintln!("audio: {e}");
     // Record in the format the device already runs at and convert in the app (to_16k). Never ask for another
     // format: on macOS cpal applies the requested rate to the device itself, for every app, and leaves it there
@@ -221,7 +228,7 @@ fn open(device: &str, buf: Arc<Mutex<Vec<f32>>>, live: Arc<AtomicBool>) -> Resul
     }
     .map_err(|e| e.to_string())?;
     s.play().map_err(|e| e.to_string())?;
-    Ok((s, rate, ch))
+    Ok((s, rate, ch, name))
 }
 
 /// Downmix (average of channels) + resample to 16 kHz (rubato, band-limited, so nothing above 8 kHz folds back
