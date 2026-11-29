@@ -15,7 +15,7 @@ mod gguf;
 #[cfg(gpu)]
 mod gpu;
 mod longform;
-mod mel;
+pub mod mel;
 mod pipeline;
 mod redux;
 mod shapes;

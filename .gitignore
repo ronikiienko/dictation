@@ -8,3 +8,8 @@ __pycache__/
 /CLAUDE.md
 # macOS Finder metadata
 .DS_Store
+# fine-tuning data: the user's transcripts, corrections and audio (local only)
+/experiments/ft/data/
+# benchmark labels and read-back refs (Claude replies read aloud): local only
+/experiments/bench/labels.jsonl
+/experiments/bench/ref_en3_readback*.txt

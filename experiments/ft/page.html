@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Corrections</title>
+<style>
+body { font: 18px -apple-system, sans-serif; max-width: 760px; margin: 60px auto; padding: 0 16px; background: #fafafa; color: #222; }
+#pos { color: #999; font-size: 14px; margin-bottom: 10px; }
+textarea { width: 100%; box-sizing: border-box; font: 22px/1.4 -apple-system, sans-serif; padding: 12px; border: 1px solid #ccc;
+  border-radius: 8px; resize: none; min-height: 3em; }
+.row { display: flex; gap: 10px; margin-top: 14px; align-items: center; }
+button { font-size: 18px; padding: 8px 18px; border-radius: 8px; border: 1px solid #ccc; background: #fff; cursor: pointer; }
+#next { background: #2a7; color: #fff; border-color: #2a7; }
+#back { margin-left: auto; border: none; background: none; color: #999; font-size: 14px; }
+#seek { width: 100%; margin-top: 14px; }
+#time { color: #999; font-size: 14px; font-variant-numeric: tabular-nums; }
+.hint { color: #999; font-size: 13px; margin-top: 18px; }
+</style>
+<div id="pos"></div>
+<textarea id="tx" spellcheck="false"></textarea>
+<input type="range" id="seek" min="0" max="1" step="0.01" value="0">
+<div class="row">
+  <span id="time"></span>
+  <button id="play" onclick="toggle()">▶ Play</button>
+  <button id="next" onclick="mark('ok')">Next</button>
+  <button onclick="mark('skip')">Skip</button>
+  <button onclick="mark('other')">Not my voice</button>
+  <button id="back" onclick="go(cur - 1)">← back</button>
+</div>
+<div class="hint">Type what you hear, "uh" and "um" too. Enter = Next · Esc = play again · ⌥← ⌥→ = 2 s back / forward. Skip = not sure what was said.</div>
+<audio id="au"></audio>
+<script>
+let pool = [], corr = {}, cur = 0;
+const $ = id => document.getElementById(id), tx = $('tx'), au = $('au');
+
+async function load() {
+  const r = await (await fetch('/items')).json(); pool = r.pool; corr = r.corr;
+  const i = pool.findIndex(p => !corr[p.take] || corr[p.take].status === 'open');
+  go(i < 0 ? pool.length - 1 : i, false);
+}
+function go(i, play = true) {
+  if (i < 0 || i >= pool.length) return;
+  cur = i; const p = pool[i], c = corr[p.take];
+  tx.value = c ? c.text : p.text; fit();
+  const done = pool.filter(q => corr[q.take] && corr[q.take].status !== 'open').length;
+  $('pos').textContent = `${i + 1} / ${pool.length}` + (c && c.status !== 'open' ? ({ok: ' · done', skip: ' · skipped', other: ' · not my voice'}[c.status]) : '') +
+    ` · ${done} finished`;
+  au.src = `data/audio/${p.take}.m4a`; if (play) au.play();
+  tx.focus(); tx.setSelectionRange(tx.value.length, tx.value.length);
+}
+function fit() { tx.style.height = 'auto'; tx.style.height = tx.scrollHeight + 4 + 'px'; }
+function toggle() { if (au.paused) { if (au.ended) au.currentTime = 0; au.play(); } else au.pause(); tx.focus(); }
+au.ontimeupdate = au.onloadedmetadata = () => {
+  $('seek').max = au.duration || 1; if (!seeking) $('seek').value = au.currentTime;
+  $('time').textContent = `${au.currentTime.toFixed(1)} / ${(au.duration || 0).toFixed(1)} s`;
+};
+let seeking = false;
+$('seek').oninput = () => { seeking = true; au.currentTime = $('seek').value; };
+$('seek').onchange = () => { seeking = false; tx.focus(); };
+function jump(d) { au.currentTime = Math.max(0, Math.min(au.duration || 0, au.currentTime + d)); if (au.paused) au.play(); }
+au.onplay = () => $('play').textContent = '❚❚ Pause';
+au.onpause = au.onended = () => $('play').textContent = '▶ Play';
+function mark(status) {
+  const p = pool[cur]; corr[p.take] = {text: tx.value.trim(), status};
+  fetch('/save', {method: 'POST', body: JSON.stringify({take: p.take, ...corr[p.take]})})
+    .catch(() => alert('Not saved: the page server is not running.'));
+  au.pause();
+  if (cur + 1 < pool.length) go(cur + 1);
+  else $('pos').textContent = 'All done. Thank you!';
+}
+tx.oninput = fit;
+tx.onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); mark('ok'); }
+  else if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); jump(-2); }
+  else if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); jump(2); }
+  else if (e.key === 'Escape') { e.preventDefault(); au.currentTime = 0; au.play(); }
+};
+load();
+</script>

@@ -1743,3 +1743,48 @@ open is the kind of audio workaround ruled out.
     so). Real fix: a Developer ID signature (same identity every build), user's decision.
 - **Pill**: amber check = meant to paste, couldn't (text on the clipboard); red cross only for copy or transcription
   failures.
+
+## Fine-tuning on own takes (started 2026-11-28, English first)
+
+Decisions (user, 2026-11-28):
+- English first; Ukrainian maybe later (its errors are bigger, so maybe more to gain).
+- Transcripts are word-for-word: fillers ("uh", "um"), repeats ("I I") and restarts are real words, in training and
+  test texts alike. No cleanup step planned.
+- Two sets from the user's own takes, corrected by the user: training (~30-45 min) and test (~15-20 min), split by
+  day (no day in both). The 10 read reference takes stay as a second test. Unsure takes are skipped, not guessed.
+- Takes chosen by heuristics for variety (days, length, topics, speaking style, loudness) plus likely-error takes
+  (disagreement with a second model, low confidence) plus some random ones.
+- Plan: LoRA on this Mac (M1, 8 GB) if a one-step feasibility check fits (~3-4 GB estimated; TDT loss on Mac
+  unverified); no swap spill for training.
+- The 10 read reference takes: refs are the clean text that was read, without the fillers/slips actually spoken, so
+  they are not word-for-word. Used only for before/after comparison (same mismatch for both sides); absolute WER on
+  them is inflated. Not in the correction pool. Real error rate comes from the hand-corrected takes.
+- Tools: experiments/ft/pick.py (pool), data in experiments/ft/data/ (local only, in .gitignore).
+- Python path for training = transformers 5.24 `ParakeetForTDT` (has the TDT loss) in `.cache/venv-coreml`, weights
+  `.cache/hf/parakeet-ultra` (moondream fp16, the app's pinned revision, SHA-256 checked). Checked against the app
+  (2026-11-28, `experiments/meldump.rs` + `experiments/ft/melcheck.py`, 8 takes): log-mel from transformers'
+  ParakeetFeatureExtractor(feature_size=128) vs the app's src/asr/mel.rs on the same samples: max |diff| <= 3e-5
+  (rounding). Samples: .wav identical to ffmpeg; .opus decoded by the app differ from ffmpeg (length +-100-400
+  samples) -> training uses the app's decoding (meldump .pcm), not ffmpeg.
+- Python greedy decode (fp32, whole take) vs today's Neural Engine model (`check` ANE=1) on the 39 pool takes: 3.7% of
+  words differ; those words have median confidence 0.58 (agreeing words 0.9998): near-ties flipped by fp16/fp32 and,
+  for > 30 s takes, the app's cutting at pauses. Before/after scoring uses the Neural Engine path.
+- Confidence (experiments/ft/conf.py, pool): median word 0.9998; 20% of words < 0.9, 2.6% < 0.5.
+- **Pilot correction set (2026-11-28)**: 39 takes picked, 34 corrected (11.3 min, 928 words), 4 skipped, 1 not the
+  user's voice. Today's Neural Engine model vs corrections (`experiments/ft/score.py`): WER 6.03% all words, 5.52%
+  without fillers/repeats (Python fp32: 5.71 / 5.06%). About half of the non-filler errors are names/terms (Claude 4x,
+  a company name 3x, llama, yt-dlp, Zipf's law, Metal's); the rest sound-alikes, plurals, small dropped words. Confidence
+  < 0.8 flags 13% of words and catches 58% of wrong words; < 0.95: 25% / 76%. Plan: these 34 = test set.
+- Found while correcting: takes saved within the same second shared one file name (3 of 1030), the later audio
+  replaced the earlier; fixed in 0.1.5 (`unique_name`, src/daemon.rs). pick.py skips names logged twice.
+- **First LoRA run (2026-11-28, `experiments/ft/train.py`, .cache/ft/run1)**: encoder q/k/v/o + feed-forward of all 24
+  blocks, rank 8, alpha 16, lr 2e-4, 4 passes, batch 1, fp16 frozen base on MPS. Train = corrected takes of Nov 20-24
+  (20 takes, 6.6 min), test = Nov 25-28 (14 takes, 472 words). Held-out loss 4.343 -> 4.194 -> 4.087 -> 4.082 ->
+  4.094 (pass 4 slightly worse). Neural Engine model built from the merged safetensors (anebuild, 4.4 s). WER test
+  5.72 -> 5.72% (clean 4.75 -> 4.30%, 21 -> 19 errors), 9 read takes 4.30 -> 4.56% (51 -> 54 of 1185): no
+  measurable change; names/terms in the test takes don't occur in the training takes.
+  Memory fixes (exact, compute for memory): joint + TDT loss in 16-frame chunks reduced to (blank, label, rest)
+  log-probs + duration logits with recomputation (loss and gradient identical to the full one: diff 0), each encoder
+  block recomputed in the backward pass. 66 s take: peak 1.5 GB allocated, 22.5 s per step; ~3 min per pass over 6.6
+  min of audio (the TDT loss's Python loop over anti-diagonals dominates). transformers' TDT loss wrapper casts ids to
+  int32 (gather on MPS rejects) -> tdt_loss called directly with int64.
