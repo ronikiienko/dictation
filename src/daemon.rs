@@ -1348,7 +1348,11 @@ async fn main_loop(
                             notice
                                 .show(
                                     "System audio was silent",
-                                    "Nothing was playing, or the app may not record system audio: System Settings → Privacy & Security → Screen & System Audio Recording.",
+                                    if cfg!(target_os = "macos") {
+                                        "Nothing was playing, or the app may not record system audio: System Settings → Privacy & Security → Screen & System Audio Recording."
+                                    } else {
+                                        "Nothing was playing on the current sound output."
+                                    },
                                     "dialog-information",
                                 )
                                 .await

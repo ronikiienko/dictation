@@ -114,6 +114,11 @@ impl Config {
                     c.cpu = true;
                     let _ = c.save();
                 }
+                // Linux: a "Monitor of …" source picked in an older version (no longer listed) -> System audio.
+                if cfg!(target_os = "linux") && c.microphone.ends_with(".monitor") {
+                    c.microphone = crate::audio::SYSTEM_AUDIO.to_string();
+                    let _ = c.save();
+                }
                 // macOS has no GPU path (since 2026-11-25): a GPU choice from an older version -> the Neural Engine.
                 if cfg!(target_os = "macos") && !c.cpu && !m.ane {
                     c.model = crate::models::default().id.to_string();

@@ -1159,7 +1159,10 @@ Upstream: both ordering fixes and the MSL cache would suit a CubeCL PR (not open
 ### Source: microphone or system audio; recording never changes a device (2026-11-21, M1, measured)
 Tray "Source" (was "Microphone") also offers "System audio (what's playing)" on macOS/Windows: cpal records the
 default output device (macOS 14.6+: Core Audio process tap, permission "System Audio Recording"; Windows: WASAPI
-loopback). Linux: pick the "Monitor of …" source. A silent system-audio take shows a notice (denied permission = silence).
+loopback). Linux (since 2026-11-29): the same entry records the monitor source of the default output, looked up at
+each take start (follows the output); the per-output "Monitor of …" sources are no longer listed (confusing: each one
+is silent unless sound plays on that output; an app sent to a non-default output isn't recorded). A saved monitor
+choice becomes System audio. A silent system-audio take shows a notice (denied permission = silence).
 Bug found on the way: the app asked cpal for 16 kHz mono, and on macOS cpal applies the requested format to the
 device itself, for every app, and never restores it. System audio -> the headphones' output was set to 16 kHz mono,
 which on Bluetooth exists only in headset mode: music in call quality, stuck after the app quit. On a mic the same

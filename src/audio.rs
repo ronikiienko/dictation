@@ -24,15 +24,14 @@ fn host() -> cpal::Host {
 /// Device id meaning "record what the computer plays" (the default output device) instead of a microphone.
 pub const SYSTEM_AUDIO: &str = "system-audio";
 
-/// (id, human name) of every input device; id "" = system default. On macOS and Windows also SYSTEM_AUDIO (on
-/// Linux the sound server already lists "Monitor of …" sources for that; those of unplugged outputs and microphone
-/// jacks with nothing in them are left out, see `unplugged`).
+/// (id, human name) of every input device; id "" = system default, plus SYSTEM_AUDIO ("what's playing"). On Linux
+/// the sound server lists a "Monitor of …" source per output instead (each = what plays on that one output): those
+/// are left out for the single SYSTEM_AUDIO entry, which records the monitor of the current default output
+/// (`default_monitor`). Microphone jacks with nothing in them are left out too (`hidden`).
 pub fn input_devices() -> Vec<(String, String)> {
     let mut out = vec![(String::new(), "System default".to_string())];
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    out.push((SYSTEM_AUDIO.to_string(), "System audio (what's playing)".to_string()));
     #[cfg(target_os = "linux")]
-    let hidden = unplugged();
+    let hidden = hidden();
     if let Ok(devs) = host().input_devices() {
         for d in devs {
             let (Ok(id), Ok(desc)) = (d.id(), d.description()) else { continue };
@@ -44,34 +43,45 @@ pub fn input_devices() -> Vec<(String, String)> {
             out.push((id, desc.name().to_string()));
         }
     }
+    out.push((SYSTEM_AUDIO.to_string(), "System audio (what's playing)".to_string()));
     out
 }
 
-/// Sound server names of the sources that can only record silence: whose own port (a microphone jack) or, for a
-/// "Monitor of …", whose output's port (an HDMI/DisplayPort output without a monitor or one without speakers) the
-/// server reports as not available (jack detection; the HDMI/DP state comes from the monitor itself). "Unknown"
-/// (built-in microphones and speakers, no detection) stays listed. Empty when the server can't be asked.
+/// Ask the sound server (PulseAudio protocol) on a thread, giving up after 1 s: `Client::from_env` can block
+/// without a timeout (cpal does the same). None: no answer.
 #[cfg(target_os = "linux")]
-fn unplugged() -> std::collections::HashSet<String> {
-    use pulseaudio::protocol::port_info::{PortAvailable, PortInfo};
-    use std::collections::HashSet;
-    let off = |ports: &[PortInfo], active: usize| ports.get(active).is_some_and(|p| p.available == PortAvailable::No);
-    // `Client::from_env` can block without a timeout (cpal does the same): ask on a thread, give up after 1 s.
+fn ask_server<T: Send + 'static>(f: impl FnOnce(&pulseaudio::Client) -> Option<T> + Send + 'static) -> Option<T> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let r = (|| {
-            let c = pulseaudio::Client::from_env(c"dictation-devices").ok()?;
-            let sinks = futures_executor::block_on(c.list_sinks()).ok()?;
-            let sources = futures_executor::block_on(c.list_sources()).ok()?;
-            let off_sinks: HashSet<u32> = sinks.iter().filter(|s| off(&s.ports, s.active_port)).map(|s| s.index).collect();
-            let names = sources.into_iter().filter(|s| {
-                off(&s.ports, s.active_port) || s.monitor_of_sink_index.is_some_and(|i| off_sinks.contains(&i))
-            });
-            Some(names.map(|s| s.name.to_string_lossy().into_owned()).collect::<HashSet<String>>())
-        })();
-        let _ = tx.send(r.unwrap_or_default());
+        let r = pulseaudio::Client::from_env(c"dictation-devices").ok().and_then(|c| f(&c));
+        let _ = tx.send(r);
     });
-    rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default()
+    rx.recv_timeout(Duration::from_secs(1)).ok().flatten()
+}
+
+/// Sound server names of the sources not to list: every "Monitor of …" (SYSTEM_AUDIO stands for them), and
+/// microphone jacks the server reports as not available (jack detection; "unknown", e.g. built-in microphones,
+/// stays listed). Empty when the server can't be asked.
+#[cfg(target_os = "linux")]
+fn hidden() -> std::collections::HashSet<String> {
+    use pulseaudio::protocol::port_info::PortAvailable;
+    ask_server(|c| {
+        let sources = futures_executor::block_on(c.list_sources()).ok()?;
+        let names = sources.into_iter().filter(|s| {
+            s.monitor_of_sink_index.is_some() || s.ports.get(s.active_port).is_some_and(|p| p.available == PortAvailable::No)
+        });
+        Some(names.map(|s| s.name.to_string_lossy().into_owned()).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// Sound server name of the monitor of the default output (what plays there), e.g. "bluez_output.….monitor".
+#[cfg(target_os = "linux")]
+fn default_monitor() -> Option<String> {
+    ask_server(|c| {
+        let sink = futures_executor::block_on(c.sink_info_by_name(pulseaudio::protocol::DEFAULT_SINK.to_owned())).ok()?;
+        Some(sink.monitor_source_name?.to_string_lossy().into_owned())
+    })
 }
 
 /// A running recording. Audio is captured on its own thread (cpal streams are not Send); stop() returns the take.
@@ -148,8 +158,16 @@ fn open(device: &str, buf: Arc<Mutex<Vec<f32>>>, live: Arc<AtomicBool>) -> Resul
     // System audio: an input stream on the output device. cpal records it with a Core Audio process tap on macOS
     // (14.6+, asks for "System Audio Recording" permission; denied = silence, not an error), WASAPI loopback on Windows.
     let system = device == SYSTEM_AUDIO;
+    // Linux: the monitor source of the default output (cpal records only from sources).
+    #[cfg(target_os = "linux")]
+    let output = || {
+        let mon = default_monitor()?;
+        host.input_devices().ok()?.find(|d| d.id().is_ok_and(|id| id.to_string().split_once(':').is_some_and(|(_, n)| n == mon)))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let output = || host.default_output_device();
     let dev = if system {
-        host.default_output_device()
+        output()
     } else if device.is_empty() {
         host.default_input_device()
     } else {
@@ -165,7 +183,7 @@ fn open(device: &str, buf: Arc<Mutex<Vec<f32>>>, live: Arc<AtomicBool>) -> Resul
     // Record in the format the device already runs at and convert in the app (to_16k). Never ask for another
     // format: on macOS cpal applies the requested rate to the device itself, for every app, and leaves it there
     // (16 kHz on Bluetooth headphones = headset/call quality, even after the app quits).
-    let def = if system { dev.default_output_config() } else { dev.default_input_config() }.map_err(|e| e.to_string())?;
+    let def = if system && !cfg!(target_os = "linux") { dev.default_output_config() } else { dev.default_input_config() }.map_err(|e| e.to_string())?;
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut cfg: cpal::StreamConfig = def.config();
     // Linux (PulseAudio protocol): the block size is a property of our stream only. Without it the server hands over
