@@ -105,6 +105,24 @@ fn run_here(p: &PathBuf, srt: bool, local: &mut Option<asr::Asr>) -> Result<Stri
     Ok(text)
 }
 
+const HELP: &str = "\
+dictation - offline speech-to-text (Parakeet; 25 European languages, detected by itself). Nothing leaves this computer.
+
+usage:
+  dictation                      run the tray app (record with the shortcut, the text is pasted where you type)
+  dictation transcribe <file>... print the text of audio/video files ('# <file>' before each if there
+                                 are several). Audio: wav, mp3, flac, ogg, opus, m4a/aac, aiff, caf; video:
+                                 mp4, mov, mkv, webm (the sound track). Uses the running app if there is one, else
+                                 loads the model itself. Progress and errors go to stderr, the text to stdout.
+  dictation transcribe --srt <file>...   the same as subtitles (.srt) with timings
+  dictation toggle               start / stop a take in the running app (for a custom shortcut or scripts)
+  dictation sweep                compile GPU kernels ahead of time (the app does this by itself; not on macOS)
+  dictation --version            the app's version
+  dictation --help               this text
+
+The model is downloaded by the tray app on its first start; settings are in its tray menu.
+";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.first().is_some_and(|a| a == "sweep" || a == "transcribe") {
@@ -114,6 +132,10 @@ fn main() {
         [] => daemon::run(),
         ["--version" | "-V" | "version"] => {
             println!("dictation {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        ["--help" | "-h" | "help"] => {
+            print!("{HELP}");
             Ok(())
         }
         [cmd @ "toggle"] => match daemon::send(cmd) {
@@ -126,7 +148,7 @@ fn main() {
         ["sweep", "full"] => sweep(true).map_err(Into::into),
         ["transcribe", "--srt", files @ ..] if !files.is_empty() => transcribe(files, true).map_err(Into::into),
         ["transcribe", files @ ..] if !files.is_empty() => transcribe(files, false).map_err(Into::into),
-        _ => Err("usage: dictation [toggle | sweep | transcribe [--srt] <file>... | --version]".into()),
+        _ => Err(format!("{HELP}\n(unknown arguments: {})", args.join(" ")).into()),
     };
     if let Err(e) = r {
         if !e.to_string().is_empty() {
