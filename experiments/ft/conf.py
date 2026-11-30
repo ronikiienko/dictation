@@ -17,7 +17,7 @@ REC = os.path.expanduser('~/Library/Application Support/dictation/recordings/' i
                          else '~/.local/share/dictation/recordings/')  # the app's data folder (directories crate)
 dev = os.environ.get('DEVICE', 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
 
-model = ParakeetForTDT.from_pretrained(M, dtype=torch.float32).to(dev).eval()
+model = ParakeetForTDT.from_pretrained(M, dtype=getattr(torch, os.environ.get('DTYPE', 'float32'))).to(dev).eval()  # DTYPE=float16: half the GPU memory
 fe = ParakeetFeatureExtractor(feature_size=128)  # Ultra: 128 mel bands (default 80)
 tok = Tokenizer.from_file(M + '/tokenizer.json')
 cfg = model.config
@@ -37,7 +37,7 @@ def decode(pcm):
 
 @torch.no_grad()
 def decode_mel(mel, mask=None):  # mel [frames, n_mels] -> [(token, prob, frame)]
-    mel = torch.as_tensor(mel)[None].to(dev)
+    mel = torch.as_tensor(mel)[None].to(dev, model.dtype)
     mask = torch.ones(mel.shape[:2], dtype=torch.long) if mask is None else torch.as_tensor(mask)[None]
     enc = model.get_audio_features(input_features=mel, attention_mask=mask.to(dev)).pooler_output[0]  # [T, joint]
     T = enc.shape[0]
@@ -51,7 +51,7 @@ def decode_mel(mel, mask=None):  # mel [frames, n_mels] -> [(token, prob, frame)
     t, sym = 0, 0
     while t < T:
         logits = model.joint.head(torch.relu(enc[t] + d))
-        p = torch.softmax(logits[:V], -1)
+        p = torch.softmax(logits[:V].float(), -1)
         k = int(p.argmax()); dur = DUR[int(logits[V:].argmax())]
         if k != BLANK:
             out.append((k, float(p[k]), t))

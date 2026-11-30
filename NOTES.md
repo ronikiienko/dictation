@@ -1805,3 +1805,46 @@ Decisions (user, 2026-11-28):
   block recomputed in the backward pass. 66 s take: peak 1.5 GB allocated, 22.5 s per step; ~3 min per pass over 6.6
   min of audio (the TDT loss's Python loop over anti-diagonals dominates). transformers' TDT loss wrapper casts ids to
   int32 (gather on MPS rejects) -> tdt_loss called directly with int64.
+
+### Fine-tuning on the Linux laptop, teachers, and fixing from chat context (2026-11-29, Ryzen 5600H + RTX 3050 Ti, measured)
+- **Data**: the Mac's takes copied to a local network share (path via `SHARE` env in the scripts), with the Mac's
+  corrections. ~2500 takes, 7.5 h, almost all English. No take stored twice; a few files claimed by 2 log lines
+  (pre-0.1.5 name collision) are left out. This laptop: ~280 takes, 80 min. The app log now records `"device"` per
+  take (commit 484ab40), for sorting by mic later.
+- **Other voices**: speaker embeddings (experiments/ft/speaker.py, microsoft/wavlm-base-plus-sv, cosine to the mean)
+  don't separate them (the lowest scores were empty/noise takes or the user's own). Only a handful of takes -> ignored.
+- **Setup here**: `.cache/venv-ft` (torch 2.15+cu132, transformers 5.24.1), weights `.cache/hf/parakeet-ultra` (the app's
+  pinned revision, sha256 checked), app mel via `meldump` -> `.cache/ft/mel/`. `conf.py` takes `DTYPE=float16`.
+- **Speed vs M1**: same train.py, same settings/split: trial step on the 66 s take 6.6 s (M1 22.5 s), peak 1.62 GB;
+  a pass over 6.6 min of audio 44-47 s (M1 ~3 min) -> ~3.5-4x faster, ~8 min of audio per minute. Not optimized
+  (batch 1, block recompute, Python TDT loss loop; batching + CUDA graphs + torch.compile are the likely gains).
+- **LoRA run here** (.cache/ft/run1-linux): held-out loss 0.387 -> 0.331 over 4 passes. Held-out WER (Python greedy,
+  app mel, 14 takes): all 5.93 -> 5.51%, clean 5.20 -> 4.30%; 6 takes changed (3 better, 1 worse) -> too small to
+  call. **Open**: the Mac run logged held-out loss 4.343 for the same script and data; here 0.387. Not explained;
+  compare `--trial` on both machines (first line here: loss 0.32186).
+- **Teacher: ElevenLabs Scribe v3** (experiments/ft/scribe.py; key in `.cache/secrets/`, never printed; training
+  opt-out set first; `no_verbatim=false` keeps fillers; transcripts not stored on their side, DELETE returns 404).
+  Free plan cost measured ~65 credits/min -> 10k credits/month ~= 2.5 h; per-second billing. On the 34 corrected
+  takes, raw WER Parakeet 6.14% vs Scribe 8.30%; normalized (hyphens, joined words): all words 56 vs 59 errors,
+  without fillers/repeats 45 vs 39 -> **not clearly better**. Scribe gets names right more often but adds words not
+  said. Benchmark (AA-WER v2.2) Scribe 1.95% vs Parakeet v3 4.55%: the gap vanishes on these takes. AssemblyAI's free
+  tier can't opt out of training.
+- **Voxtral Mini 3B** (Q8_0 GGUF, llama.cpp `llama-mtmd-cli`, encoder on CPU `--no-mmproj-offload`, ~1.1x real
+  time): 15.0% WER, clean 11.1%: drops/condenses phrases despite a verbatim prompt. Not useful. Nemotron 3.5
+  Transcribe (34B MoE) doesn't fit (smallest GGUF ~15 GB).
+- **Agreement**: where Parakeet and Scribe write the same word (94.4% of words) it is wrong 0.6%; where they differ
+  (5.6%) wrong 53%. Voxtral as a third vote adds nothing.
+- **Fixing substitutions from chat context (the direction now)**: the errors that matter are everyday words swapped
+  for similar-sounding ones and wrong word boundaries, not fillers. Most takes were dictated into Claude Code chats,
+  so the local chat logs give context (exclude the running session's own log). A model gets Parakeet's text, the end
+  of Claude's previous message and the user's next message, and fixes only clearly misheard words (instruction kept
+  locally in .cache/ft/fix/). Results:
+  - 12 corrected takes, no context: Parakeet 24 word errors -> Haiku 5.5 14, Opus 5.5 10; neither changed the clean
+    takes.
+  - 50 random laptop takes with context: Opus 39 changes, none judged wrong; Haiku 34, one wrong, and missed the
+    meaning-based fixes. Cost ~45-57k tokens per batch, mostly fixed overhead -> Opus not more expensive per batch.
+  - 73 more laptop takes, Opus only: 24 changes in 13 takes, 60 untouched.
+- **Tools**: experiments/ft/pick_teacher.py (1 h selection for a teacher: 2/3 low-confidence with >= 3 words, 1/3
+  random, test days and reference takes out; not sent anywhere), scribe.py, speaker.py; outputs in .cache/ft/.
+- **Next**: Mac chat context (only previous/next message per take, extracted on the Mac); labels = Parakeet text +
+  context fixes; fine-tune; score substitutions/word-boundary errors only (fillers ignored).
