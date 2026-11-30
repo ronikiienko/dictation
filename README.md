@@ -44,6 +44,10 @@ takes 1–2 minutes. Progress is shown in the tray menu. Later starts take about
 - Shortcut: Ctrl+Alt+Space on macOS, Meta+Y suggested on Linux (the desktop asks you to confirm it). Change it in
   the tray menu.
 - All settings are in the tray menu.
+- Command line: `dictation transcribe <file>…` prints the text of audio/video files (using the running app if it's
+  open), `dictation --help` lists everything. Tray menu → Terminal command “dictation” makes `dictation` a command
+  in any terminal (Linux: a link in `~/.local/bin`; macOS: a link in `/usr/local/bin`, asks for your password;
+  Windows: the app's folder added to your Path). Untick to remove it. Handy for scripts and AI agents.
 - The model takes ~900 MB of memory while loaded (~1.2 GB on the Neural Engine). By default it's unloaded 1 minute
   after the last take, and the next take loads it again in about a second. Tray menu → Keep model loaded.
 - Settings, models and saved recordings are in one folder: `~/.local/share/dictation/` on Linux,

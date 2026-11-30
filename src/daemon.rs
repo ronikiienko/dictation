@@ -52,6 +52,8 @@ pub enum Ev {
     Quit,
     /// Tray "Open at login" ticked (true) or unticked.
     SetLogin(bool),
+    /// Tray "Terminal command" ticked (true) or unticked.
+    SetCli(bool),
     /// Periodic check for the idle unload.
     Tick,
     UnloadNow,
@@ -325,6 +327,8 @@ struct Tray {
     missing: Vec<crate::perms::Missing>,
     /// Opens at login (crate::login); None: can't be set here (not running as Dictation.app, other systems).
     login: Option<bool>,
+    /// `dictation` on the PATH runs this app (crate::cli); None: can't be offered here.
+    cli: Option<bool>,
     /// How the last take ended and its number: the recording window's done mark (shown once per take).
     done: Option<(crate::overlay::Outcome, u64)>,
     /// The last take's length and how long transcribing it took ("" before the first take).
@@ -488,6 +492,7 @@ impl tray::Model for Tray {
     fn menu_opening(&mut self) {
         self.mics = audio::input_devices(); // pick up newly plugged microphones
         self.login = crate::login::enabled(); // may have been switched in the system's settings
+        self.cli = crate::cli::enabled();
         self.missing = crate::perms::missing(self.cfg.microphone != audio::SYSTEM_AUDIO); // granted meanwhile?
     }
     fn hotkey(&self) -> String {
@@ -691,6 +696,9 @@ impl tray::Model for Tray {
         ]);
         if let Some(on) = self.login {
             items.push(Check { label: "Open at login".into(), checked: on, enabled: true, click: self.send(move || Ev::SetLogin(!on)) });
+        }
+        if let Some(on) = self.cli {
+            items.push(Check { label: "Terminal command “dictation”".into(), checked: on, enabled: true, click: self.send(move || Ev::SetCli(!on)) });
         }
         items.extend([
             Action {
@@ -1055,6 +1063,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         log::set_max_level(log::LevelFilter::Warn);
     }
     crate::login::refresh(); // an autostart entry follows the binary if it moved (Linux)
+    crate::cli::refresh(); // so does the terminal command's link
     if std::env::var_os(RESTARTED).is_some() {
         // Started by the old instance as it quits (see the end of `run`): give it time to go.
         // SAFETY: still single-threaded here (main thread, before the tray and runtime start).
@@ -1085,6 +1094,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         reading: None,
         takes: 0,
         login: crate::login::enabled(),
+        cli: crate::cli::enabled(),
         missing: crate::perms::missing(cfg.microphone != audio::SYSTEM_AUDIO),
         done: None,
         last: String::new(),
@@ -1591,6 +1601,18 @@ async fn main_loop(
                 }
                 let now = crate::login::enabled();
                 tray.update(move |t: &mut Tray| t.login = now).await;
+            }
+            Ev::SetCli(on) => {
+                match crate::cli::set(on) {
+                    Ok(None) => println!("terminal command: {on}"),
+                    Ok(Some(note)) => notice.show("Terminal command", &note, "dialog-information").await,
+                    Err(e) => {
+                        eprintln!("terminal command: {e}");
+                        notice.show("Terminal command: couldn't change it", &e, "dialog-error").await
+                    }
+                }
+                let now = crate::cli::enabled();
+                tray.update(move |t: &mut Tray| t.cli = now).await;
             }
             Ev::SweepProgress(_) | Ev::Progress(_) | Ev::Reading(_) | Ev::ShortcutDown(_) | Ev::ShortcutUp(_) => unreachable!("handled above"),
         }
