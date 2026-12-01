@@ -52,12 +52,39 @@ pub fn gpu() -> &'static str {
 #[cfg(not(gpu))]
 pub fn choose_gpu(_name: &str) {}
 
+/// What the user is told when the GPU has no room for the model, usually because another app holds its memory.
+pub const GPU_FULL: &str = "Not enough GPU memory: another app is probably using it. Close that app and try again, \
+or choose the CPU in the tray menu (Model).";
+
+/// Set by any thread's panic about GPU memory: CubeCL often runs out on its own device thread, and the error that
+/// reaches us then only says the work "was torn down" (seen 2026-12-01: "Must have enough memory for a uniform").
+static GPU_OOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// burn reports GPU failures (out of memory, lost device, ...) by panicking, the Neural Engine path its CoreML errors
-/// too: turn them into errors.
+/// too: turn them into errors. Out of GPU memory becomes `GPU_FULL`: CubeCL's message is a page of internals (the
+/// panic hook has already printed it in full to stderr).
 fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let p = info.payload();
+            let msg = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied());
+            if msg.is_some_and(|m| m.contains("out of device memory")) {
+                GPU_OOM.store(true, Relaxed);
+            }
+            default(info)
+        }));
+    });
+    GPU_OOM.store(false, Relaxed);
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| {
         let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
-        Err(msg.unwrap_or_else(|| "speech model error".into()))
+        Err(match msg {
+            Some(m) if m.contains("out of device memory") || GPU_OOM.load(Relaxed) => GPU_FULL.into(),
+            Some(m) => m,
+            None => "speech model error".into(),
+        })
     })
 }
 
@@ -95,6 +122,8 @@ impl Asr {
             let _ = Tensor::<1>::zeros([1], &dev).into_data(); // wait for the uploads
             Ok(Asr { model: Some(model), dev: Some(dev) })
         })
+        // Failed midway (out of memory): there's no Asr to drop, so hand back here what the uploads took.
+        .inspect_err(|_| release(&gpu::device()))
     }
 
     /// Everything on the CPU (cpu.rs): no GPU, no kernels to compile or tune.
@@ -245,10 +274,21 @@ impl Asr {
 impl Drop for Asr {
     fn drop(&mut self) {
         self.model = None;
-        let Some(dev) = &self.dev else { return };
-        let _ = guard(|| {
-            dev.memory_cleanup();
-            Ok(())
-        });
+        if let Some(dev) = &self.dev {
+            release(dev);
+        }
     }
+}
+
+/// Gives the GPU memory nothing uses any more back to the driver. Cleanup, a query (waits for the device thread),
+/// cleanup again: after a load that ran out of memory only that order gave it back (one cleanup left 400-650 MiB
+/// with the app until it quit, 2026-12-01).
+#[cfg(gpu)]
+fn release(dev: &Device) {
+    let _ = guard(|| {
+        dev.memory_cleanup();
+        let _ = dev.memory_pool_usage();
+        dev.memory_cleanup();
+        Ok(())
+    });
 }

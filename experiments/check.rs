@@ -61,6 +61,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     asr::set_kernel_cache(&std::env::var("KERNELS").map(std::path::PathBuf::from).unwrap_or(m.kernel_cache()));
     let t = Instant::now();
     let w = std::env::var("WEIGHTS").map(std::path::PathBuf::from).unwrap_or(m.weights());
+    // LOADFAIL=1: for a load that fails (GPU memory nearly full): what this process still holds afterwards.
+    if std::env::var("LOADFAIL").is_ok() {
+        let mine = || {
+            let smi = std::process::Command::new("nvidia-smi").args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]).output().unwrap();
+            let me = String::from_utf8_lossy(&smi.stdout).lines().find(|l| l.starts_with(&format!("{},", std::process::id()))).map(|l| l.split(',').nth(1).unwrap().trim().to_string());
+            format!("VRAM {} MiB | {}", me.unwrap_or("-".into()), pool())
+        };
+        let r = load(&w).and_then(|mut a| a.run(&vec![0.0; RATE]).map(|_| a));
+        eprintln!("load: {}", r.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|e| e.chars().take(200).collect()));
+        drop(r);
+        for s in [0, 2, 5] {
+            std::thread::sleep(std::time::Duration::from_secs(s));
+            eprintln!("after +{s} s: {}", mine());
+        }
+        return Ok(());
+    }
     let mut a = load(&w)?;
     a.run(&vec![0.0; RATE])?;
     eprintln!("ready {:.2}s", t.elapsed().as_secs_f64());

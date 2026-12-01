@@ -73,7 +73,13 @@ impl Model {
         // Test only: F32=1 f32 activations, DEQ=1 weights dequantized (no int8 kernels), to see what f16 + int8 cost.
         let f32 = std::env::var("F32").is_ok();
         let l = Ld { g, dev: &dev, low: if f32 { FloatDType::F32 } else { FloatDType::F16 }, q8: std::env::var("DEQ").is_err() };
-        let enc = dev.memory_persistent_allocations(&l, |l| Encoder::load(l));
+        // A panic inside (out of GPU memory) must not escape the window: CubeCL switches back to normal allocations
+        // only after the closure returns, and left in persistent mode a failed load's memory could not be given back
+        // (Asr::load's cleanup, 2026-12-01). Caught here, re-raised once the window is closed.
+        let enc = dev.memory_persistent_allocations(&l, |l| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Encoder::load(l)))
+        });
+        let enc = enc.unwrap_or_else(|p| std::panic::resume_unwind(p));
         let vad = Vad::load(&l);
         let joint_enc = (l.lin("joint.enc.weight"), l.row("joint.enc.bias"));
         Self::with_engine(g, Engine::Gpu { dev, enc, vad, joint_enc })

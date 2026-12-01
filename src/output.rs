@@ -120,12 +120,14 @@ impl Clipboard {
 }
 
 /// Short notifications (result, errors). Recording state is shown by the tray icon and the start/stop sounds, not by
-/// notifications. Linux: each replaces the previous one, 4 s, not kept in history, theme icon. macOS/Windows: plain
-/// title + body (those features don't exist there: the OS decides how long, they stack, the icon is the app's).
+/// notifications. Linux: each replaces the previous one while that is still on screen, 4 s, not kept in history, theme
+/// icon. macOS/Windows: plain title + body (those features don't exist there: the OS decides how long, they stack, the
+/// icon is the app's).
 #[derive(Default)]
 pub struct Notice {
+    /// The last notification and when it was shown.
     #[cfg(target_os = "linux")]
-    pub id: Option<u32>,
+    pub id: Option<(u32, std::time::Instant)>,
     pub enabled: bool,
 }
 
@@ -167,11 +169,15 @@ impl Notice {
         {
             use notify_rust::{Hint, Timeout};
             n.icon(icon).timeout(Timeout::Milliseconds(4000)).hint(Hint::Transient(true));
-            if let Some(id) = self.id {
+            // Replace only one still on screen: Plasma silently drops a replacement of an expired notification
+            // (a failed take's "Transcription failed" was lost that way, its "Model failed to load" had expired).
+            if let Some((id, at)) = self.id
+                && at.elapsed() < std::time::Duration::from_millis(3500)
+            {
                 n.id(id);
             }
             match n.show_async().await {
-                Ok(h) => self.id = Some(h.id()),
+                Ok(h) => self.id = Some((h.id(), std::time::Instant::now())),
                 Err(e) => eprintln!("notification: {e}"),
             }
         }

@@ -161,9 +161,10 @@ fn run() -> Result<(), String> {
     }
     queue.roundtrip(&mut s).map_err(|e| e.to_string())?; // the screens' names (DICTATION_PILL_OUTPUT)
     loop {
-        let v = wanted();
-        if s.painter.set(v) {
-            if v == View::Hidden {
+        // What the painter shows, not what was asked: it may turn a done mark into Hidden (paint.rs, `set`). Going
+        // by the request left the window open with nothing drawn and this loop spinning (frozen pill, 2026-12-01).
+        if s.painter.set(wanted()) {
+            if !s.painter.visible() {
                 s.layer = None; // destroys the surface
                 s.configured = false;
             } else if s.layer.is_none() {

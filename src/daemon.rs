@@ -177,6 +177,7 @@ async fn read_file(tx: &mpsc::UnboundedSender<Ev>, path: std::path::PathBuf) -> 
 
 fn engine(jobs: std_mpsc::Receiver<Job>, ev: mpsc::UnboundedSender<Ev>) {
     let mut model: Option<asr::Asr> = None;
+    let mut load_err: Option<String> = None; // why the last load failed: the reason a take then gets
     let mut recording = false;
     let mut awake_runs = 0u32;
     loop {
@@ -229,6 +230,7 @@ fn engine(jobs: std_mpsc::Receiver<Job>, ev: mpsc::UnboundedSender<Ev>) {
                     model = Some(a);
                     Ok(format!("loaded in {:.1} s", t.elapsed().as_secs_f64()))
                 })();
+                load_err = r.as_ref().err().cloned();
                 let _ = ev.send(Ev::EngineLoaded(r));
             }
             Job::PrepareAne { weights, dir } => {
@@ -274,7 +276,7 @@ fn engine(jobs: std_mpsc::Receiver<Job>, ev: mpsc::UnboundedSender<Ev>) {
                 let t = Instant::now();
                 let r = match model.as_mut() {
                     Some(a) => a.run_progress(&x, progress_sender(&ev)),
-                    None => Err("model not loaded".into()),
+                    None => Err(load_err.clone().unwrap_or_else(|| "The speech model isn't loaded.".into())),
                 };
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 if let Ok((_, s)) = &r {
@@ -288,7 +290,7 @@ fn engine(jobs: std_mpsc::Receiver<Job>, ev: mpsc::UnboundedSender<Ev>) {
                 let r = match model.as_mut() {
                     Some(a) if srt => a.run_words_progress(&x, progress).map(|(w, s)| (crate::subtitles::srt(&w), s)),
                     Some(a) => a.run_progress(&x, progress),
-                    None => Err("model not loaded".into()),
+                    None => Err(load_err.clone().unwrap_or_else(|| "The speech model isn't loaded.".into())),
                 };
                 if let Ok((_, s)) = &r {
                     timing_line("", s);
@@ -1513,7 +1515,24 @@ async fn main_loop(
                     eprintln!("model load failed: {e}");
                     mem = Mem::Unloaded; // the next take tries again
                     load_failed = true;
-                    notice.show("Model failed to load", &e, "dialog-error").await;
+                    if let Some(r) = rec.take() {
+                        // Loads while you speak: the take can't be transcribed, so end it now rather than let you
+                        // talk on into it (user, 2026-12-01). What it recorded so far (about a second) is dropped.
+                        let _ = r.stop();
+                        let _ = jobs.send(Job::Recording(false));
+                        held = None;
+                        if cfg.sounds {
+                            audio::play(audio::Cue::Stop);
+                        }
+                        state = if busy > 0 { State::Transcribing } else { State::Idle };
+                        notice.show("Recording stopped", &e, "dialog-error").await;
+                        done_no += 1;
+                        let n = done_no;
+                        tray.update(move |t: &mut Tray| t.done = Some((crate::overlay::Outcome::Failed, n))).await;
+                    } else if busy == 0 {
+                        // A take or file already waiting for the model fails with this reason in its own notification.
+                        notice.show("Model failed to load", &e, "dialog-error").await;
+                    }
                 }
             },
             Ev::Swept(r) if ane => {

@@ -1764,6 +1764,31 @@ open is the kind of audio workaround ruled out.
 - **Pill**: amber check = meant to paste, couldn't (text on the clipboard); red cross only for copy or transcription
   failures.
 
+### Out of VRAM while another app holds the GPU (2026-12-01, Ryzen 5600H + RTX 3050 Ti, measured)
+Another app holding ~3 GB of the 4 GB made the model load (at the take's start) run out of VRAM. What happened, and fixed:
+- **The take went on and was lost at the end**: now a load failing while recording stops the take at once (stop sound,
+  red cross, one notification "Recording stopped" with the reason). A take already stopped fails with the same reason.
+- **The message was a page of CubeCL internals**: out of GPU memory now reads "Not enough GPU memory: another app is
+  probably using it ... or choose the CPU in the tray menu (Model)". Often CubeCL runs out on its own device thread and
+  the error we get only says the work "was torn down", so a panic hook notes "out of device memory" from any thread.
+- **Notifications vanished** (only the red cross showed): Plasma silently drops a notification that replaces one already
+  expired (checked with dbus-monitor: replacement accepted, never shown). Replace only while the last one is on screen.
+- **Frozen pill, overlay thread at 100% CPU**: the overlay loop went by the requested view, not the painter's (which
+  turns a done mark without a transcribing phase into Hidden), so the window stayed open with nothing drawn.
+- **The failed load kept 400-650 MiB** until the app quit (all of it in CubeCL's persistent pool, 0 bytes in use).
+  Two causes: `memory_persistent_allocations` switches back to normal allocations only after its closure returns, so a
+  panic inside left the stream in persistent mode (pipeline.rs now catches and re-raises after the window); and one
+  `memory_cleanup()` frees nothing - cleanup, a pool query (waits for the device thread), cleanup again does
+  (`asr::release`, also used on unload). **Workaround, the "why" of the second cleanup is not understood**; measured with
+  `LOADFAIL=1` in check (a filler holding VRAM so 450/600/700 MiB stay free): 393/523/650 MB stayed reserved before,
+  36-107 MiB of VRAM after (the context). In the app: 4 failed takes in a row, then 228 MiB (164 before). A failure in
+  the warm-up run instead of the upload is rare (free VRAM within ~10 MiB of enough) and not reproduced in check.
+- Peak VRAM for reference: loaded ~770, a take 785-990 MiB, ~1.1 GB after many different lengths in one process
+  ("Memory outside the pool" above). Testing note: never fill VRAM to near-full and leave it - KWin draws the 4K screen
+  on this GPU and froze when it couldn't get buffers; the filler used here leaves ~550 MiB and gives up after 2 s at
+  <150 MiB free. Tested only Linux + NVIDIA; the code is CubeCL-level, not driver-specific. macOS (no GPU path, unified
+  memory) shares only the stop-the-take part.
+
 ## Fine-tuning on own takes (started 2026-11-28, English first)
 
 Decisions (user, 2026-11-28):

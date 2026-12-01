@@ -84,8 +84,9 @@ impl Painter {
     /// Show this; true if it changed. A new take starts with flat bars.
     pub fn set(&mut self, mut v: View) -> bool {
         if let View::Done(_, n) = v {
-            // Once per take, and only right after the pill showed that take (not out of nowhere).
-            if self.done == Some(n) || !matches!(self.view, View::Transcribing(_)) {
+            // Once per take, and only right after the pill showed that take (not out of nowhere): transcribing it,
+            // or still recording when the take was stopped because the model failed to load.
+            if self.done == Some(n) || !matches!(self.view, View::Transcribing(_) | View::Starting | View::Recording) {
                 v = if matches!(self.view, View::Done(..)) { self.view } else { View::Hidden };
             } else {
                 self.done = Some(n);
