@@ -79,6 +79,18 @@ pub enum Ev {
     SweepProgress(f64),
     /// The sweep finished; the model stays loaded. Ok = load/sweep info.
     Swept(Result<String, String>),
+    /// A command from the control socket (`dictation start` etc.): the reply (one JSON line) goes back on the sender.
+    Command(Command, tokio::sync::oneshot::Sender<String>),
+}
+
+/// What `dictation start|stop|unload|download|get|set` asks the running app.
+pub enum Command {
+    Start,
+    Stop,
+    Unload,
+    Download,
+    Get,
+    Set(String, String),
 }
 
 pub struct Take {
@@ -828,6 +840,25 @@ async fn socket_task(tx: mpsc::UnboundedSender<Ev>, status: tokio::sync::watch::
             let reply = match line.trim() {
                 "toggle" => tx.send(Ev::Toggle).map(|_| "ok".to_string()),
                 "status" => Ok(status.borrow().clone()),
+                l if matches!(l, "start" | "stop" | "unload" | "download" | "get") || l.starts_with("set ") => {
+                    let cmd = match l {
+                        "start" => Command::Start,
+                        "stop" => Command::Stop,
+                        "unload" => Command::Unload,
+                        "download" => Command::Download,
+                        "get" => Command::Get,
+                        _ => {
+                            let rest = &l[4..];
+                            let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
+                            Command::Set(k.to_string(), v.to_string())
+                        }
+                    };
+                    let (reply, back) = tokio::sync::oneshot::channel();
+                    match tx.send(Ev::Command(cmd, reply)) {
+                        Ok(()) => Ok(back.await.unwrap_or_else(|_| serde_json::json!({"error": "the app stopped"}).to_string())),
+                        Err(e) => Err(e),
+                    }
+                }
                 // "transcribe <path>" / "subtitles <path>" -> {"text": ...} (.srt content for subtitles) or {"error": ...}
                 l if l.starts_with("transcribe ") || l.starts_with("subtitles ") => {
                     let (cmd, path) = l.split_once(' ').unwrap();
@@ -1158,6 +1189,60 @@ fn start_download(tx: &mpsc::UnboundedSender<Ev>, tray: &tray::Handle<Tray>) {
     });
 }
 
+/// The app's state for `dictation status` and as the reply to commands (one JSON object).
+struct Status<'a> {
+    state: State,
+    mem: Mem,
+    downloading: bool,
+    cfg: &'a Config,
+    cpu: bool,
+    shortcut: &'a str,
+    /// Takes finished (transcribed or failed) since the app started, and those still waiting to be transcribed.
+    takes_done: u64,
+    takes_pending: usize,
+    files_pending: usize,
+    last_text: &'a str,
+    last_error: &'a str,
+    last_notice: &'a str,
+}
+
+impl Status<'_> {
+    fn json(&self) -> serde_json::Value {
+        let state = match self.state {
+            State::NoModel => "no-model",
+            State::Idle => "idle",
+            State::Starting => "starting",
+            State::Recording => "recording",
+            State::Transcribing => "transcribing",
+            State::Optimizing => "preparing",
+        };
+        let mem = match self.mem {
+            Mem::Unloaded => "unloaded",
+            Mem::Loading => "loading",
+            Mem::Loaded => "loaded",
+        };
+        let m = models::current();
+        let processor = if m.ane { "neural-engine".to_string() } else if self.cpu { "cpu".to_string() } else { format!("gpu: {}", asr::gpu()) };
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "state": state,
+            "model": m.id,
+            "processor": processor,
+            "model_memory": mem,
+            "downloading": self.downloading,
+            "microphone": self.cfg.microphone,
+            "output": self.cfg.output,
+            "shortcut": self.shortcut,
+            "takes_done": self.takes_done,
+            "takes_pending": self.takes_pending,
+            "files_pending": self.files_pending,
+            "last_text": self.last_text,
+            "last_error": self.last_error,
+            "last_notice": self.last_notice,
+        })
+    }
+}
+
 /// -> whether to restart (another GPU was chosen).
 async fn main_loop(
     mut cfg: Config,
@@ -1240,6 +1325,11 @@ async fn main_loop(
     let mut sweep_tried = false; // once per run: a failed sweep is not retried (takes still work, first ones slower)
     let mut restart = false; // another GPU chosen: restart once no take is running
     let cpu = cfg.cpu; // fixed for this run: switching restarts the app
+    let mut last_text = String::new(); // the last take's text (`dictation status`, `dictation stop`)
+    let mut last_error = String::new(); // why the last take failed ("" = it didn't)
+    // A command waiting for its reply (sent after the command's event is handled): the reply channel, the notice
+    // count before it (a notice shown meanwhile is the command's error) and extra fields for the reply.
+    let mut answer: Option<(tokio::sync::oneshot::Sender<String>, u64, serde_json::Value)> = None;
 
     // Queue a (re)load of the configured model on the engine thread. Takes queued after it wait for it.
     let load = |mem: &mut Mem| {
@@ -1257,7 +1347,41 @@ async fn main_loop(
     }
     let _ = tx.send(Ev::Tick); // first pass of the checks below: optimizing for the GPU, "Always" loading
 
-    let _ = status_tx.send(serde_json::json!({"state": format!("{state:?}"), "model_memory": format!("{mem:?}"), "shortcut": ""}).to_string());
+    macro_rules! status {
+        () => {
+            Status {
+                state,
+                mem,
+                downloading,
+                cfg: &cfg,
+                cpu,
+                shortcut: &shortcut,
+                takes_done: done_no,
+                takes_pending: busy.saturating_sub(files),
+                files_pending: files,
+                last_text: &last_text,
+                last_error: &last_error,
+                last_notice: &notice.last,
+            }
+            .json()
+        };
+    }
+    // Answer the waiting command: the status now, its own fields, and "notice" if one was shown while handling it.
+    macro_rules! answer {
+        () => {
+            if let Some((reply, count, extra)) = answer.take() {
+                let mut v = status!();
+                if notice.count > count {
+                    v["notice"] = notice.last.clone().into();
+                }
+                if let (Some(v), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
+                    v.extend(extra.clone());
+                }
+                let _ = reply.send(v.to_string());
+            }
+        };
+    }
+    let _ = status_tx.send(status!().to_string());
     loop {
         let Some(ev) = rx.recv().await else { break };
         // Sweep progress changes no state shown in the tray: handled here, without the bookkeeping below.
@@ -1292,6 +1416,39 @@ async fn main_loop(
             Ev::Progress(done) => {
                 tray.update(move |t: &mut Tray| t.progress = Some((done * 100.0) as u32)).await;
                 continue;
+            }
+            Ev::Command(c, reply) => {
+                let mut extra = serde_json::json!({});
+                let ev = match c {
+                    Command::Start if rec.is_some() => Ev::Tick,
+                    Command::Start => {
+                        held = None; // not started by the shortcut: its release must not stop it
+                        Ev::Toggle
+                    }
+                    Command::Stop => {
+                        extra = serde_json::json!({"stopped": rec.is_some()});
+                        if rec.is_some() { Ev::Toggle } else { Ev::Tick }
+                    }
+                    Command::Unload => Ev::UnloadNow,
+                    Command::Download if installed() => Ev::Tick,
+                    Command::Download => Ev::Download,
+                    Command::Get => {
+                        let _ = reply.send(crate::control::get(&cfg).to_string());
+                        continue;
+                    }
+                    Command::Set(key, value) => match crate::control::set(&cfg, &key, &value) {
+                        Ok(new) => {
+                            extra = serde_json::json!({"restart": crate::control::restarts(&cfg, &new)});
+                            Ev::Set(new)
+                        }
+                        Err(e) => {
+                            let _ = reply.send(serde_json::json!({"error": e}).to_string());
+                            continue;
+                        }
+                    },
+                };
+                answer = Some((reply, notice.count, extra));
+                ev
             }
             ev => ev,
         };
@@ -1442,6 +1599,8 @@ async fn main_loop(
                         }
                         println!("{:.1}s audio, {:.0} ms: {}", t.audio.len() as f64 / RATE as f64, t.ms, t.text);
                         let took = if t.ms < 1000.0 { format!("{:.0} ms", t.ms) } else { format!("{:.1} s", t.ms / 1000.0) };
+                        last_text = t.text.clone();
+                        last_error.clear();
                         let last = format!("Last take: {:.1} s, transcribed in {took}", t.audio.len() as f64 / RATE as f64);
                         tray.update(move |tr: &mut Tray| tr.last = last).await;
                         if cfg.save_recordings {
@@ -1450,6 +1609,8 @@ async fn main_loop(
                         outcome
                     }
                     Err(e) => {
+                        last_text.clear();
+                        last_error = e.clone();
                         notice.show("Transcription failed", &e, "dialog-error").await;
                         Outcome::Failed
                     }
@@ -1525,6 +1686,8 @@ async fn main_loop(
                             audio::play(audio::Cue::Stop);
                         }
                         state = if busy > 0 { State::Transcribing } else { State::Idle };
+                        last_text.clear();
+                        last_error = e.clone();
                         notice.show("Recording stopped", &e, "dialog-error").await;
                         done_no += 1;
                         let n = done_no;
@@ -1637,7 +1800,9 @@ async fn main_loop(
                 let now = crate::cli::enabled();
                 tray.update(move |t: &mut Tray| t.cli = now).await;
             }
-            Ev::SweepProgress(_) | Ev::Progress(_) | Ev::Reading(_) | Ev::ShortcutDown(_) | Ev::ShortcutUp(_) => unreachable!("handled above"),
+            Ev::SweepProgress(_) | Ev::Progress(_) | Ev::Reading(_) | Ev::ShortcutDown(_) | Ev::ShortcutUp(_) | Ev::Command(..) => {
+                unreachable!("handled above")
+            }
         }
         notice.enabled = cfg.notifications;
         if state == State::NoModel && installed() {
@@ -1654,6 +1819,7 @@ async fn main_loop(
         // A GPU change applies once the current take is pasted.
         if restart && rec.is_none() && busy == 0 {
             println!("model or processor changed ({}, {:?}): restarting", models::by_id(&cfg.model).id, if models::by_id(&cfg.model).ane { "Neural Engine" } else if cfg.cpu { "CPU" } else if cfg.gpu.is_empty() { "automatic" } else { &cfg.gpu });
+            answer!();
             break;
         }
         // Once per GPU (and build): compile/tune kernels for every take length before the first take, so no take
@@ -1714,10 +1880,8 @@ async fn main_loop(
             t.cfg = c;
         })
         .await;
-        let _ = status_tx.send(
-            serde_json::json!({"state": format!("{state:?}"), "model_memory": format!("{mem:?}"), "shortcut": shortcut})
-                .to_string(),
-        );
+        let _ = status_tx.send(status!().to_string());
+        answer!();
     }
     if let Some(r) = rec {
         let _ = r.stop();

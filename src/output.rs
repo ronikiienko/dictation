@@ -129,11 +129,17 @@ pub struct Notice {
     #[cfg(target_os = "linux")]
     pub id: Option<(u32, std::time::Instant)>,
     pub enabled: bool,
+    /// The last notice's text ("title: body"), also when notifications are off: `dictation status` reports it.
+    pub last: String,
+    /// Notices shown so far (counted also when notifications are off).
+    pub count: u64,
 }
 
 impl Notice {
     /// `icon`: a theme icon name, Linux only.
     pub async fn show(&mut self, title: &str, body: &str, icon: &str) {
+        self.last = if body.is_empty() { title.to_string() } else { format!("{title}: {body}") };
+        self.count += 1;
         if !self.enabled {
             return;
         }
