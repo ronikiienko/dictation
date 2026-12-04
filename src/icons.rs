@@ -10,7 +10,7 @@ pub enum Icon {
     Starting,
     /// Microphone on red.
     Recording,
-    /// Three dots on blue.
+    /// Three dots on blue: busy (transcribing, or voicing a file).
     Transcribing,
     /// Down arrow on teal.
     Downloading,

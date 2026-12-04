@@ -587,8 +587,9 @@ impl tray::Model for Tray {
         match self.state {
             State::Recording => Icon::Recording,
             State::Starting => Icon::Starting,
-            _ if self.download.is_some() => Icon::Downloading,
+            _ if self.download.is_some() || self.voice_download.is_some() => Icon::Downloading,
             State::Transcribing => Icon::Transcribing,
+            _ if self.voicing.is_some() => Icon::Transcribing, // the same "busy" dots: a file being voiced
             State::Idle if self.reading.is_some() => Icon::Transcribing,
             State::Optimizing => Icon::Optimizing,
             State::NoModel => Icon::Warning,
