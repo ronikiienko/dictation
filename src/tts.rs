@@ -49,11 +49,20 @@ pub struct Voice {
     voice_file: &'static str,
     /// Where it runs, as the menu shows it ("CPU", "GPU", "Neural Engine").
     pub runs_on: &'static str,
+    /// Seconds of speech per character of text, roughly: for the progress of voicing a file.
+    secs_per_char: f64,
 }
 
 /// Phonon 31m (gradium, Apache-2.0; runtime `ptts`, CPU, q8), English, Harper voice.
-pub const PHONON_31M_EN: Voice =
-    Voice { id: "phonon-31m-en", name: "Phonon 31m, English", files: &FILES, voice_file: "harper.safetensors", runs_on: "CPU" };
+/// 0.051 s per character: 3320 chars of English -> 169.6 s.
+pub const PHONON_31M_EN: Voice = Voice {
+    id: "phonon-31m-en",
+    name: "Phonon 31m, English",
+    files: &FILES,
+    voice_file: "harper.safetensors",
+    runs_on: "CPU",
+    secs_per_char: 0.051,
+};
 
 pub const VOICES: [&Voice; 1] = [&PHONON_31M_EN];
 
@@ -110,6 +119,8 @@ pub struct TextJob {
     pub text: String,
     /// Per mille done.
     pub progress: Arc<AtomicU32>,
+    /// Set: stop; the reply is Err(STOPPED).
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
     /// -> mono samples and their rate.
     pub reply: tokio::sync::oneshot::Sender<Result<(Vec<f32>, u32), String>>,
 }
@@ -162,20 +173,38 @@ fn not_downloaded(voice: &Voice) -> String {
     format!("Download {} ({} MB) in the tray menu: Read aloud model.", voice.name, voice.size_mb())
 }
 
+/// A text job's error when it was stopped.
+pub const STOPPED: &str = "stopped";
+
 /// `text` as audio, line by line (each line's own start and end are the pause between them; lines without letters or
-/// digits are skipped). `progress`: per mille of the text done.
-fn voice_text(tts: &ptts::synth::Synth, text: &str, progress: &AtomicU32) -> Result<Vec<f32>, String> {
-    let total = text.len().max(1);
-    let (mut done, mut pcm) = (0, Vec::new());
+/// digits are skipped). `progress`: per mille of the text done; within a line estimated from the audio made so far
+/// (`secs_per_char`), never past that line's share.
+fn voice_text(
+    tts: &ptts::synth::Synth,
+    voice: &Voice,
+    text: &str,
+    progress: &AtomicU32,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<f32>, String> {
+    let total = text.len().max(1) as f64;
+    let rate = tts.sample_rate() as f64;
+    let (mut done, mut pcm) = (0usize, Vec::new());
     for line in text.split_inclusive('\n') {
-        done += line.len();
-        let line = line.trim();
-        if line.chars().any(char::is_alphanumeric) {
-            for chunk in tts.stream(line).map_err(|e| e.to_string())? {
+        let words = line.trim();
+        if words.chars().any(char::is_alphanumeric) {
+            let start = pcm.len();
+            for chunk in tts.stream(words).map_err(|e| e.to_string())? {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(STOPPED.into());
+                }
                 pcm.extend(chunk.map_err(|e| e.to_string())?);
+                let made = (pcm.len() - start) as f64 / rate / voice.secs_per_char;
+                let here = made.min(line.len() as f64 * 0.99);
+                progress.store(((done as f64 + here) * 1000.0 / total) as u32, Ordering::Relaxed);
             }
         }
-        progress.store((done * 1000 / total) as u32, Ordering::Relaxed);
+        done += line.len();
+        progress.store((done as f64 * 1000.0 / total) as u32, Ordering::Relaxed);
     }
     if pcm.is_empty() {
         return Err("no text to voice".into());
@@ -189,7 +218,7 @@ pub fn voice_here(voice: &'static Voice, text: &str, progress: &AtomicU32) -> Re
         return Err(not_downloaded(voice));
     }
     let s = load(voice)?;
-    Ok((voice_text(&s, text, progress)?, s.sample_rate()))
+    Ok((voice_text(&s, voice, text, progress, &std::sync::atomic::AtomicBool::new(false))?, s.sample_rate()))
 }
 
 /// Load `voice` unless it's the one loaded.
@@ -231,7 +260,7 @@ fn reader(mut inbox: Inbox, report: impl Fn(&str, &str), done: impl Fn()) {
                         let t = Instant::now();
                         let r = ensure(&mut tts, j.voice).and_then(|()| {
                             let (_, s) = tts.as_ref().unwrap();
-                            Ok((voice_text(s, &j.text, &j.progress)?, s.sample_rate()))
+                            Ok((voice_text(s, j.voice, &j.text, &j.progress, &j.stop)?, s.sample_rate()))
                         });
                         if let Ok((pcm, rate)) = &r {
                             let secs = pcm.len() as f64 / *rate as f64;

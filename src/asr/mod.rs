@@ -28,6 +28,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 pub use pipeline::{Timing, Word};
+
+/// Stop the file being transcribed (`run_progress` / `run_words_progress`): set, the rest of the audio is skipped and
+/// they return Err(STOPPED). The app sets it only while a file runs and clears it before the next one.
+pub static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub const STOPPED: &str = "stopped";
+
+fn stopped() -> bool {
+    STOP.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub use gguf::{Gguf, Value};
 pub use ane_build::{MODEL as ANE_MODEL, build as build_ane};
 pub use redux::{convert as convert_redux, convert_ultra_head};
@@ -247,7 +256,8 @@ impl Asr {
             return Ok((Vec::new(), Timing::default()));
         }
         let m = self.model.as_ref().ok_or("model not loaded")?;
-        guard(|| Ok(m.transcribe_words(pcm, &mut progress)))
+        let r = guard(|| Ok(m.transcribe_words(pcm, &mut progress)))?;
+        if stopped() { Err(STOPPED.into()) } else { Ok(r) }
     }
 
     /// Neural Engine: one encode of silence to keep it from winding down during a take (pipeline::Model::keep_awake).
@@ -266,7 +276,8 @@ impl Asr {
             return Ok((String::new(), Timing::default()));
         }
         let m = self.model.as_ref().ok_or("model not loaded")?;
-        guard(|| Ok(m.transcribe(pcm, &mut progress)))
+        let r = guard(|| Ok(m.transcribe(pcm, &mut progress)))?;
+        if stopped() { Err(STOPPED.into()) } else { Ok(r) }
     }
 }
 

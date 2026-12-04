@@ -1818,6 +1818,11 @@ changed: on Linux the kernel cache key changes (one re-sweep).
   voicing a file, transcribing a file. Starting another is refused with a notification naming what runs (commands
   get it as an error); only the same feature's own controls act on what runs. Gap left: between two files of a
   tray batch nothing counts as running.
+- Stop a file job (2026-12-04): tray "Stop transcribing/voicing" under the status line, or `dictation stop` when no
+  take runs. Transcribing stops between encoder segments and decoder pieces (asr::STOP), voicing between chunks;
+  nothing is saved, a tray batch stops too. Voicing progress is now estimated within a line from the audio made
+  (0.051 s of audio per character on Phonon 31m) instead of jumping per line. Tested by command (voicing and a
+  170 s transcription stopped, the next job worked); the tray item not tested.
 - Read-aloud key with C (Ctrl+Option+C, 2026-12-04): half the Cmd+C fallbacks copied nothing; the copy now also
   waits for C to be up (the shortcut's C still down spoiled the simulated one).
 - Delay after the copy (2026-12-04): was model load ~150 ms + voice priming ~180 ms (ptts primes a voice on its first

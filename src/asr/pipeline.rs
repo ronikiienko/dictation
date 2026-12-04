@@ -219,7 +219,7 @@ impl Model {
         if matches!(self.engine, Engine::Cpu(_)) || segs.len() < 2 {
             let mut out = Vec::new();
             for &(start, len) in segs {
-                out.push(self.one_shot_tokens(&pcm[start..start + len], t));
+                out.push(if super::stopped() { Vec::new() } else { self.one_shot_tokens(&pcm[start..start + len], t) });
                 report(out.len());
             }
             return out;
@@ -237,7 +237,7 @@ impl Model {
             };
             for &(start, len) in segs {
                 let piece = &pcm[start..start + len];
-                let enc = (piece.len() >= self.lf.min_feature_samples).then(|| self.encode(piece, t));
+                let enc = (piece.len() >= self.lf.min_feature_samples && !super::stopped()).then(|| self.encode(piece, t));
                 if let Some(h) = pending.take() {
                     join(h, &mut out, t);
                 }
@@ -339,6 +339,9 @@ impl Model {
     fn segments(&self, pcm: &[f32], progress: Progress) -> Vec<(usize, usize)> {
         let rate = self.lf.sample_rate as f64;
         longform::pause_segments(pcm.len(), &self.lf, |start, len| {
+            if super::stopped() {
+                return Vec::new(); // the rest scans as silence, nothing more is computed
+            }
             let probs = self.speech_probs(&pcm[start..start + len]);
             progress(SCAN_SHARE * (start + len) as f64 / pcm.len() as f64);
             let duration = len as f64 / rate;

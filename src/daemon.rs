@@ -99,6 +99,9 @@ pub enum Ev {
     SpeakDone,
     /// A text voiced (or failed): one less voicing running.
     VoiceDone,
+    /// Tray "Stop transcribing" / "Stop voicing", or `dictation stop` without a take: stop the file job (a tray batch
+    /// stops entirely: no further files, nothing saved).
+    StopFile,
     /// Something the text-to-speech thread wants to tell (title, body).
     SpeakNotice(String, String),
     /// A command from the control socket (`dictation start` etc.): the reply (one JSON line) goes back on the sender.
@@ -361,6 +364,8 @@ struct Tray {
     reading: Option<(String, u32)>,
     /// macOS: a text file being voiced (name, % done).
     voicing: Option<(String, u32)>,
+    /// A file job runs: the label of the item that stops it.
+    stop_label: Option<&'static str>,
     /// Takes (not files) waiting for or being transcribed: the recording window shows for those only.
     takes: usize,
     /// Permissions the system withholds (crate::perms): tray lines that open their settings page.
@@ -664,6 +669,9 @@ impl tray::Model for Tray {
         };
 
         let mut items = vec![Label(self.status_text())];
+        if let Some(label) = self.stop_label {
+            items.push(Action { label: label.into(), enabled: true, click: self.send(|| Ev::StopFile) });
+        }
         for &m in &self.missing {
             items.push(Action { label: m.label().into(), enabled: true, click: tray::click(move || m.open_settings()) });
         }
@@ -1017,7 +1025,7 @@ async fn dialog<T: Send + 'static>(show: impl FnOnce() -> Option<T> + Send + 'st
     tokio::task::spawn_blocking(show).await.ok().flatten()
 }
 
-async fn pick_files(tx: mpsc::UnboundedSender<Ev>, srt: bool) {
+async fn pick_files(tx: mpsc::UnboundedSender<Ev>, srt: bool, stop: Arc<std::sync::atomic::AtomicBool>) {
     use std::path::PathBuf;
     let picker = rfd::FileDialog::new()
         .set_title(if srt { "Make subtitles for audio or video" } else { "Transcribe audio or video" })
@@ -1030,6 +1038,7 @@ async fn pick_files(tx: mpsc::UnboundedSender<Ev>, srt: bool) {
     let mut done: Vec<(PathBuf, String)> = Vec::new();
     for path in files.iter().cloned() {
         let r = match read_file(&tx, path.clone()).await {
+            _ if stop.load(Ordering::Relaxed) => return, // stopped: no further files, nothing saved
             Ok(x) => {
                 let (reply, back) = tokio::sync::oneshot::channel();
                 if tx.send(Ev::File(x, srt, reply)).is_err() {
@@ -1039,6 +1048,9 @@ async fn pick_files(tx: mpsc::UnboundedSender<Ev>, srt: bool) {
             }
             Err(e) => Err(e),
         };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         match r {
             Ok(text) => done.push((path, text)),
             Err(e) => {
@@ -1095,7 +1107,7 @@ fn write_audio(out: &std::path::Path, (pcm, rate): &(Vec<f32>, u32), opus: bool)
 
 /// Tray "Voice a file", like pick_files the other way: pick text files, voice them all (failures reported as they
 /// happen), then one save dialog (several files: a folder); each saved file is shown in the file manager.
-async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool) {
+async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool, stop: Arc<std::sync::atomic::AtomicBool>) {
     use std::path::PathBuf;
     let picker = rfd::FileDialog::new()
         .set_title("Voice text files")
@@ -1108,6 +1120,7 @@ async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool) {
     for path in files {
         let name = file_name(&path);
         let r = match read_text(&path) {
+            _ if stop.load(Ordering::Relaxed) => return, // stopped: no further files, nothing saved
             Ok(text) => {
                 let (reply, back) = tokio::sync::oneshot::channel();
                 if tx.send(Ev::VoiceText(name.clone(), text, reply)).is_err() {
@@ -1117,6 +1130,9 @@ async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool) {
             }
             Err(e) => Err(e),
         };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         match r {
             Ok(audio) => done.push((path, audio)),
             Err(e) => {
@@ -1315,6 +1331,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         progress: None,
         reading: None,
         voicing: None,
+        stop_label: None,
         takes: 0,
         login: crate::login::enabled(),
         cli: crate::cli::enabled(),
@@ -1515,6 +1532,9 @@ async fn main_loop(
     // One thing at a time: dictation, read aloud, voicing a file, transcribing a file (busy_with!).
     let mut speaking = false; // read aloud: a press forwarded, not yet SpeakDone
     let mut voicing = 0usize; // texts being voiced (a file, from the tray or `dictation voice`)
+    // Stop the running file job (Ev::StopFile): voicing checks it per chunk, a tray batch before each file; the
+    // speech model has its own flag (asr::STOP). Cleared when a new job starts with nothing running.
+    let stop_files = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // What runs now (None: nothing), as a notification line.
     macro_rules! busy_with {
         () => {
@@ -1651,8 +1671,15 @@ async fn main_loop(
                         Ev::Toggle
                     }
                     Command::Stop => {
-                        extra = serde_json::json!({"stopped": rec.is_some()});
-                        if rec.is_some() { Ev::Toggle } else { Ev::Tick }
+                        let file = rec.is_none() && (files > 0 || reading || voicing > 0);
+                        extra = serde_json::json!({"stopped": rec.is_some() || file});
+                        if rec.is_some() {
+                            Ev::Toggle
+                        } else if file {
+                            Ev::StopFile // no take: the file job
+                        } else {
+                            Ev::Tick
+                        }
                     }
                     Command::Unload => Ev::UnloadNow,
                     Command::Download if installed() => Ev::Tick,
@@ -1857,6 +1884,9 @@ async fn main_loop(
                         load_failed = false;
                         load(&mut mem);
                     }
+                    if files == 0 {
+                        crate::asr::STOP.store(false, Ordering::Relaxed); // a new job, not one stopped before
+                    }
                     busy += 1;
                     files += 1;
                     let _ = jobs.send(Job::File(x, srt, reply));
@@ -1867,11 +1897,19 @@ async fn main_loop(
                 }
             }
             Ev::PickFiles(srt) => match busy_with!() {
-                None | Some("A file is being transcribed") => drop(tokio::spawn(pick_files(tx.clone(), srt))),
+                None => {
+                    stop_files.store(false, Ordering::Relaxed);
+                    tokio::spawn(pick_files(tx.clone(), srt, stop_files.clone()));
+                }
+                Some("A file is being transcribed") => drop(tokio::spawn(pick_files(tx.clone(), srt, stop_files.clone()))),
                 Some(what) => notice.show(what, "Transcribing a file is available again when it's done.", "dialog-information").await,
             },
             Ev::PickTextFiles(opus) => match busy_with!() {
-                None | Some("A file is being voiced") => drop(tokio::spawn(pick_text_files(tx.clone(), opus))),
+                None => {
+                    stop_files.store(false, Ordering::Relaxed);
+                    tokio::spawn(pick_text_files(tx.clone(), opus, stop_files.clone()));
+                }
+                Some("A file is being voiced") => drop(tokio::spawn(pick_text_files(tx.clone(), opus, stop_files.clone()))),
                 Some(what) => notice.show(what, "Voicing a file is available again when it's done.", "dialog-information").await,
             },
             Ev::VoiceText(_, _, reply) if busy_with!().is_some_and(|w| w != "A file is being voiced") => {
@@ -1880,11 +1918,14 @@ async fn main_loop(
             Ev::VoiceText(name, text, reply) => {
                 #[cfg(target_os = "macos")]
                 {
+                    if voicing == 0 {
+                        stop_files.store(false, Ordering::Relaxed); // a new job, not one stopped before
+                    }
                     voicing += 1;
                     let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
                     let (job_reply, back) = tokio::sync::oneshot::channel();
                     let voice = crate::tts::by_id(&cfg.speak_model);
-                    let job = crate::tts::TextJob { voice, text, progress: progress.clone(), reply: job_reply };
+                    let job = crate::tts::TextJob { voice, text, progress: progress.clone(), stop: stop_files.clone(), reply: job_reply };
                     if speak.send(crate::tts::Msg::Text(job)).is_err() {
                         voicing -= 1;
                         let _ = reply.send(Err("the voice thread stopped".into()));
@@ -2023,6 +2064,21 @@ async fn main_loop(
                 Some(what) => notice.show(what, "Read aloud is available again when it's done.", "dialog-information").await,
             },
             Ev::SpeakDone => speaking = false,
+            Ev::StopFile => {
+                let what = if files > 0 || reading {
+                    crate::asr::STOP.store(true, Ordering::Relaxed);
+                    "transcribing"
+                } else if voicing > 0 {
+                    "voicing"
+                } else {
+                    ""
+                };
+                if !what.is_empty() {
+                    stop_files.store(true, Ordering::Relaxed);
+                    println!("file: stopped {what}");
+                    notice.show(&format!("Stopped {what}"), "Nothing was saved.", "dialog-information").await;
+                }
+            }
             Ev::VoiceDone => voicing = voicing.saturating_sub(1),
             Ev::SpeakNotice(title, body) => notice.show(&title, &body, "dialog-information").await,
             Ev::UnloadNow => {
@@ -2209,6 +2265,13 @@ async fn main_loop(
             }
         }
         let (s, m, c, takes) = (state, mem, cfg.clone(), busy.saturating_sub(files));
+        let stop_label = if files > 0 || reading {
+            Some("Stop transcribing")
+        } else if voicing > 0 {
+            Some("Stop voicing")
+        } else {
+            None
+        };
         // Permissions granted (or taken away) in the system's settings show up within a tick (10 s) or the next event.
         let missing = crate::perms::missing(cfg.microphone != audio::SYSTEM_AUDIO);
         tray.update(move |t: &mut Tray| {
@@ -2222,6 +2285,7 @@ async fn main_loop(
             t.state = s;
             t.mem = m;
             t.cfg = c;
+            t.stop_label = stop_label;
         })
         .await;
         let _ = status_tx.send(status!().to_string());
