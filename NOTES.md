@@ -1834,11 +1834,12 @@ changed: on Linux the kernel cache key changes (one re-sweep).
 - One file job at a time, also of the same kind (2026-12-04): a second voicing or transcription used to be let in
   (for tray batches) and queued; the tray line then flipped between the two and Stop hit both. Now refused like any
   other; a batch sends the next file after the last one is done (Ev::FileDone now goes before the reply).
-- Read aloud in the recording window (2026-12-04): while a read runs (press until done) the pill shows light blue
-  bars following the voice as the sound output takes it (rodio source wrapper in tts.rs feeding overlay::level), flat
-  until it starts; hidden after, no mark. Range -40..-6 dBFS from measured 50 ms peaks of Phonon 31m (median -16,
-  90% -10, max -7; the microphone's -50..-10 would keep the bars near the top). On Bluetooth the bars may lead the
-  sound by the output latency (~245 ms). Checked by the user on screen.
+- Read aloud in the status window (2026-12-04, renamed from "Recording window" the same day): while a read runs
+  (press until done) the pill shows light blue bars following the voice as the sound output takes it (rodio source
+  wrapper in tts.rs feeding overlay::level), flat until it starts; hidden after, no mark. Range -40..-6 dBFS from
+  measured 50 ms peaks of Phonon 31m (median -16, 90% -10, max -7; the microphone's -50..-10 would keep the bars
+  near the top). On Bluetooth the bars may lead the sound by the output latency (~245 ms). Checked by the user on
+  screen.
 - The command line is the tray's twin (2026-12-04, user's decision): every command goes through the running app
   under the same limits. Removed: transcribing and voicing in the command's own process when the app isn't running,
   and get/set on config.toml without the app; they now say the app isn't running.

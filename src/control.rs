@@ -33,7 +33,7 @@ pub fn get(cfg: &Config) -> Value {
         "paste_keys": ["ctrl-v", "ctrl-shift-v", "shift-insert"],
         "keep_loaded": ["after-take", "one-minute", "ten-minutes", "always"],
         "sounds": "true / false",
-        "overlay": "true / false (the recording window)",
+        "overlay": "true / false (the status window)",
         "notifications": "true / false",
         "save_recordings": "true / false (keep every take in the app folder's recordings/)",
     });

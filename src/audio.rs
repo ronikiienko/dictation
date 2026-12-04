@@ -199,7 +199,7 @@ fn open(device: &str, buf: Arc<Mutex<Vec<f32>>>, live: Arc<AtomicBool>) -> Resul
     }
     let (rate, ch) = (cfg.sample_rate, cfg.channels);
     // Appends a block; before the mic is live, from its first non-zero value on (whole frames), dropping the rest.
-    // The block's loudest sample also goes to the recording window's bars.
+    // The block's loudest sample also goes to the status window's bars.
     let keep = move |d: &mut dyn Iterator<Item = f32>| {
         let mut b = buf.lock().unwrap();
         if live.load(Ordering::Relaxed) {

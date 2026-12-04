@@ -130,12 +130,12 @@ impl Dispatch2<wp_presentation_feedback::WpPresentationFeedback, State> for Show
 const CALLBACK_WAIT: Duration = Duration::from_millis(250);
 
 fn run() -> Result<(), String> {
-    let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland ({e}); no recording window"))?;
+    let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland ({e}); no status window"))?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|e| e.to_string())?;
     let qh = queue.handle();
     let compositor = CompositorState::bind(&globals, &qh).map_err(|e| e.to_string())?;
     let layer_shell =
-        LayerShell::bind(&globals, &qh).map_err(|_| "the desktop has no layer shell (GNOME?); no recording window".to_string())?;
+        LayerShell::bind(&globals, &qh).map_err(|_| "the desktop has no layer shell (GNOME?); no status window".to_string())?;
     let shm = Shm::bind(&globals, &qh).map_err(|e| e.to_string())?;
     let pool = SlotPool::new((WIDTH * HEIGHT * 4.0 * 4.0) as usize, &shm).map_err(|e| e.to_string())?;
     let mut s = State {

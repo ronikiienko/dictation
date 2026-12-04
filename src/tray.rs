@@ -46,7 +46,7 @@ pub trait Model: Send + 'static {
     }
     fn hotkey_pressed(&self) {}
     fn hotkey_released(&self) {}
-    /// What the recording window (crate::overlay) shows.
+    /// What the status window (crate::overlay) shows.
     fn overlay(&self) -> crate::overlay::View {
         crate::overlay::View::Hidden
     }
@@ -227,7 +227,7 @@ mod imp {
         HotKey(GlobalHotKeyEvent),
         /// The app thread is done: stop the loop.
         Done,
-        /// The screen refreshed while the recording window shows (macOS: its display link).
+        /// The screen refreshed while the status window shows (macOS: its display link).
         Frame,
         /// Open the key picker (window title, what to do with the key pressed; None = cancelled).
         PickKey(String, Box<dyn FnOnce(Option<String>) + Send>),
@@ -331,7 +331,7 @@ mod imp {
         #[cfg(target_os = "macos")]
         let mut overlay: Option<crate::overlay::Window> = None;
         el.run_return(|event, _target, flow| {
-            // The recording window animates while shown: wake up for its next frame.
+            // The status window animates while shown: wake up for its next frame.
             #[cfg(target_os = "macos")]
             if let Some(o) = overlay.as_mut() {
                 o.tick();
@@ -357,7 +357,7 @@ mod imp {
                         hf.send(Ev::Frame);
                     }) {
                         Ok(w) => overlay = Some(w),
-                        Err(e) => log::error!("recording window: {e}"),
+                        Err(e) => log::error!("status window: {e}"),
                     }
                 }
                 Event::UserEvent(Ev::PickKey(title, done)) => {

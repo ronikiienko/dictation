@@ -367,11 +367,11 @@ struct Tray {
     reading: Option<(String, u32)>,
     /// macOS: a text file being voiced (name, % done).
     voicing: Option<(String, u32)>,
-    /// Read aloud runs (a press forwarded until its read is done): the recording window shows it.
+    /// Read aloud runs (a press forwarded until its read is done): the status window shows it.
     speaking: bool,
     /// A file job runs: the label of the item that stops it.
     stop_label: Option<&'static str>,
-    /// Takes (not files) waiting for or being transcribed: the recording window shows for those only.
+    /// Takes (not files) waiting for or being transcribed: the status window shows for those only.
     takes: usize,
     /// Permissions the system withholds (crate::perms): tray lines that open their settings page.
     missing: Vec<crate::perms::Missing>,
@@ -379,7 +379,7 @@ struct Tray {
     login: Option<bool>,
     /// `dictation` on the PATH runs this app (crate::cli); None: can't be offered here.
     cli: Option<bool>,
-    /// How the last take ended and its number: the recording window's done mark (shown once per take).
+    /// How the last take ended and its number: the status window's done mark (shown once per take).
     done: Option<(crate::overlay::Outcome, u64)>,
     /// The last take's length and how long transcribing it took ("" before the first take).
     last: String,
@@ -853,7 +853,7 @@ impl tray::Model for Tray {
                 ],
             },
             Check { label: "Sounds".into(), checked: self.cfg.sounds, enabled: true, click: self.setting(|c| c.sounds = !c.sounds) },
-            Check { label: "Recording window".into(), checked: self.cfg.overlay, enabled: true, click: self.setting(|c| c.overlay = !c.overlay) },
+            Check { label: "Status window".into(), checked: self.cfg.overlay, enabled: true, click: self.setting(|c| c.overlay = !c.overlay) },
             Check {
                 label: "Notifications".into(),
                 checked: self.cfg.notifications,
@@ -1606,7 +1606,7 @@ async fn main_loop(
     let mut take_no = 0u64; // numbers takes, so a late Ev::MicLive of a stopped take is ignored
     let mut shortcut = String::new();
     let mut busy = 0usize; // takes queued in the engine
-    let mut done_no = 0u64; // numbers finished takes for the recording window's done mark
+    let mut done_no = 0u64; // numbers finished takes for the status window's done mark
     let mut files = 0usize; // files queued in the engine (also counted in `busy`)
     let mut reading = false; // a file is being read before it's transcribed
     // One thing at a time: dictation, read aloud, voicing a file, transcribing a file (busy_with!).

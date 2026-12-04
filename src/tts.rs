@@ -313,7 +313,7 @@ fn reader(mut inbox: Inbox, report: impl Fn(&str, &str), done: impl Fn()) {
     }
 }
 
-/// Audio for the player that hands each sample to the recording window's bars as the sound output takes it.
+/// Audio for the player that hands each sample to the status window's bars as the sound output takes it.
 struct Metered<S>(S);
 
 impl<S: rodio::Source> Iterator for Metered<S> {

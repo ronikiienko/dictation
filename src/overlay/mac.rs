@@ -150,7 +150,7 @@ impl Window {
         let _ = win.set_ignore_cursor_events(true);
         let link = DisplayLink::new(Box::new(wake));
         if link.is_none() {
-            log::warn!("recording window: no display link, drawing on a timer");
+            log::warn!("status window: no display link, drawing on a timer");
         }
         Ok(Window { win, painter: Painter::default(), next: Instant::now(), link })
     }
