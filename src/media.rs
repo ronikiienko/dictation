@@ -109,10 +109,32 @@ pub(crate) fn mono_to_16k(x: &[f32], rate: usize) -> Result<Vec<f32>, String> {
     c.finish()
 }
 
+/// Mono samples at `rate` -> a 16-bit PCM wav file.
+pub fn write_wav(path: &Path, x: &[f32], rate: u32) -> Result<(), String> {
+    let data = (x.len() * 2) as u32;
+    let mut b = Vec::with_capacity(44 + x.len() * 2);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    b.extend_from_slice(&1u16.to_le_bytes()); // mono
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * 2).to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data.to_le_bytes());
+    for v in x {
+        b.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(path, b).map_err(|e| e.to_string())
+}
+
 /// Mono samples at `rate` -> an Ogg Opus file (`opus-pure`, pure Rust), fullband ~48 kbit/s: the recordings'
 /// full-quality copy (the 16 kHz wav next to it is what asr heard). Opus takes 8/12/16/24/48 kHz; any other rate
 /// (44.1 kHz USB mics) is resampled to 48 kHz first.
-pub(crate) fn write_opus(path: &Path, x: &[f32], rate: u32) -> Result<(), String> {
+pub fn write_opus(path: &Path, x: &[f32], rate: u32) -> Result<(), String> {
     use opus_pure::{Application, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead};
     let e = |e: opus_pure::Error| e.to_string();
     let resampled;

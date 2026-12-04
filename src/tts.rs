@@ -7,7 +7,8 @@ use crate::models::{self, File};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -96,28 +97,149 @@ impl Voice {
 /// Unload the model after this long without a press.
 const IDLE: Duration = Duration::from_secs(60);
 
-/// Start the reader thread. -> where to send shortcut presses (with the voice model to read in). `report(title,
-/// body)`: something to tell the user.
-pub fn spawn(report: impl Fn(&str, &str) + Send + 'static) -> Sender<&'static Voice> {
+/// What the reader thread is asked to do.
+pub enum Msg {
+    /// The read-aloud shortcut was pressed (read in this voice model).
+    Press(&'static Voice),
+    /// Voice a whole text into audio (voicing a file).
+    Text(TextJob),
+}
+
+pub struct TextJob {
+    pub voice: &'static Voice,
+    pub text: String,
+    /// Per mille done.
+    pub progress: Arc<AtomicU32>,
+    /// -> mono samples and their rate.
+    pub reply: tokio::sync::oneshot::Sender<Result<(Vec<f32>, u32), String>>,
+}
+
+/// Start the reader thread. -> where to send presses and texts to voice. `report(title, body)`: something to tell the
+/// user.
+/// `done()`: a press has been handled to the end (read finished or stopped, or nothing to read).
+pub fn spawn(report: impl Fn(&str, &str) + Send + 'static, done: impl Fn() + Send + 'static) -> Sender<Msg> {
     let (tx, rx) = channel();
-    std::thread::Builder::new().name("tts".into()).spawn(move || reader(rx, report)).expect("tts thread");
+    let inbox = Inbox { rx, jobs: VecDeque::new() };
+    std::thread::Builder::new().name("tts".into()).spawn(move || reader(inbox, report, done)).expect("tts thread");
     tx
 }
 
-fn reader(rx: Receiver<&'static Voice>, report: impl Fn(&str, &str)) {
+/// The reader's messages: texts to voice that arrive during a read wait in `jobs` until it's over.
+struct Inbox {
+    rx: Receiver<Msg>,
+    jobs: VecDeque<TextJob>,
+}
+
+impl Inbox {
+    /// Presses waiting (all taken; texts set aside).
+    fn pressed(&mut self) -> bool {
+        let mut pressed = false;
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Press(_) => pressed = true,
+                Msg::Text(j) => self.jobs.push_back(j),
+            }
+        }
+        pressed
+    }
+    /// A press within `d`.
+    fn press_within(&mut self, d: Duration) -> bool {
+        match self.rx.recv_timeout(d) {
+            Ok(Msg::Press(_)) => {
+                self.pressed();
+                true
+            }
+            Ok(Msg::Text(j)) => {
+                self.jobs.push_back(j);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+fn not_downloaded(voice: &Voice) -> String {
+    format!("Download {} ({} MB) in the tray menu: Read aloud model.", voice.name, voice.size_mb())
+}
+
+/// `text` as audio, line by line (each line's own start and end are the pause between them; lines without letters or
+/// digits are skipped). `progress`: per mille of the text done.
+fn voice_text(tts: &ptts::synth::Synth, text: &str, progress: &AtomicU32) -> Result<Vec<f32>, String> {
+    let total = text.len().max(1);
+    let (mut done, mut pcm) = (0, Vec::new());
+    for line in text.split_inclusive('\n') {
+        done += line.len();
+        let line = line.trim();
+        if line.chars().any(char::is_alphanumeric) {
+            for chunk in tts.stream(line).map_err(|e| e.to_string())? {
+                pcm.extend(chunk.map_err(|e| e.to_string())?);
+            }
+        }
+        progress.store((done * 1000 / total) as u32, Ordering::Relaxed);
+    }
+    if pcm.is_empty() {
+        return Err("no text to voice".into());
+    }
+    Ok(pcm)
+}
+
+/// Voice `text` in this process (the app isn't running): loads the voice model, then like a TextJob.
+pub fn voice_here(voice: &'static Voice, text: &str, progress: &AtomicU32) -> Result<(Vec<f32>, u32), String> {
+    if !voice.installed() {
+        return Err(not_downloaded(voice));
+    }
+    let s = load(voice)?;
+    Ok((voice_text(&s, text, progress)?, s.sample_rate()))
+}
+
+/// Load `voice` unless it's the one loaded.
+fn ensure(tts: &mut Option<(&'static Voice, ptts::synth::Synth)>, voice: &'static Voice) -> Result<(), String> {
+    if tts.as_ref().is_none_or(|(v, _)| v.id != voice.id) {
+        *tts = None; // another voice model chosen: free the old one first
+        *tts = Some((voice, load(voice)?));
+    }
+    Ok(())
+}
+
+fn reader(mut inbox: Inbox, report: impl Fn(&str, &str), done: impl Fn()) {
     let mut tts: Option<(&'static Voice, ptts::synth::Synth)> = None;
     // The sound output, kept open while the model is loaded: opening it took 280-320 ms per read on Bluetooth
     // headphones. Reopened when the default output device changes.
     let mut out: Option<(cpal::DeviceId, rodio::MixerDeviceSink)> = None;
     // A press during a read with other text selected: read that next (text, when pressed, ms to get it).
     let mut next: Option<(String, Instant, f64)> = None;
+    let mut press = false; // the last message handled was a press: say when it's all done
     loop {
         let mut sink_ms = 0.0;
+        if next.is_none() && press {
+            press = false;
+            done();
+        }
         let (text, t, copy_ms) = match next.take() {
             Some(n) => n,
             None => {
-                let voice = match rx.recv_timeout(IDLE) {
-                    Ok(v) => v,
+                let msg = match inbox.jobs.pop_front() {
+                    Some(j) => Ok(Msg::Text(j)),
+                    None => inbox.rx.recv_timeout(IDLE),
+                };
+                let voice = match msg {
+                    Ok(Msg::Press(v)) => {
+                        press = true;
+                        v
+                    }
+                    Ok(Msg::Text(j)) => {
+                        let t = Instant::now();
+                        let r = ensure(&mut tts, j.voice).and_then(|()| {
+                            let (_, s) = tts.as_ref().unwrap();
+                            Ok((voice_text(s, &j.text, &j.progress)?, s.sample_rate()))
+                        });
+                        if let Ok((pcm, rate)) = &r {
+                            let secs = pcm.len() as f64 / *rate as f64;
+                            println!("tts: voiced {} chars, {secs:.1} s audio in {:.1} s", j.text.chars().count(), t.elapsed().as_secs_f64());
+                        }
+                        let _ = j.reply.send(r);
+                        continue;
+                    }
                     Err(RecvTimeoutError::Timeout) => {
                         out = None;
                         if tts.take().is_some() {
@@ -127,10 +249,9 @@ fn reader(rx: Receiver<&'static Voice>, report: impl Fn(&str, &str)) {
                     }
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
-                while rx.try_recv().is_ok() {}
+                inbox.pressed(); // presses queued meanwhile
                 if !voice.installed() {
-                    let body = format!("Download {} ({} MB) in the tray menu: Read aloud model.", voice.name, voice.size_mb());
-                    report("Read aloud needs a voice model", &body);
+                    report("Read aloud needs a voice model", &not_downloaded(voice));
                     continue;
                 }
                 let t = Instant::now();
@@ -140,17 +261,11 @@ fn reader(rx: Receiver<&'static Voice>, report: impl Fn(&str, &str)) {
                     let t = Instant::now();
                     (selection(), t.elapsed().as_secs_f64() * 1e3)
                 });
-                if tts.as_ref().is_none_or(|(v, _)| v.id != voice.id) {
-                    tts = None; // another voice model chosen: free the old one first
-                    match load(voice) {
-                        Ok(s) => tts = Some((voice, s)),
-                        Err(e) => {
-                            let _ = copy.join();
-                            eprintln!("tts: {e}");
-                            report("Read aloud failed", &e);
-                            continue;
-                        }
-                    }
+                if let Err(e) = ensure(&mut tts, voice) {
+                    let _ = copy.join();
+                    eprintln!("tts: {e}");
+                    report("Read aloud failed", &e);
+                    continue;
                 }
                 let t_sink = Instant::now();
                 let _ = output(&mut out); // an error shows below
@@ -165,7 +280,7 @@ fn reader(rx: Receiver<&'static Voice>, report: impl Fn(&str, &str)) {
             }
         };
         let (_, tts) = tts.as_ref().unwrap();
-        match output(&mut out).and_then(|sink| speak(tts, sink, &text, &rx, t, copy_ms, sink_ms)) {
+        match output(&mut out).and_then(|sink| speak(tts, sink, &text, &mut inbox, t, copy_ms, sink_ms)) {
             Ok(n) => next = n,
             Err(e) => {
                 out = None;
@@ -192,7 +307,7 @@ fn load(voice: &Voice) -> Result<ptts::synth::Synth, String> {
         .map_err(|e| e.to_string())?;
     // Run the voice prompt now (ptts keeps it), not in the first read: ~100-180 ms less to the first sound.
     s.session_default(&ptts::synth::SpeechOptions::default()).map_err(|e| e.to_string())?;
-    println!("tts: model loaded in {:.2} s", t.elapsed().as_secs_f64());
+    eprintln!("tts: model loaded in {:.2} s", t.elapsed().as_secs_f64());
     Ok(s)
 }
 
@@ -219,16 +334,16 @@ fn speak(
     tts: &ptts::synth::Synth,
     sink: &rodio::MixerDeviceSink,
     text: &str,
-    rx: &Receiver<&'static Voice>,
+    inbox: &mut Inbox,
     t: Instant,
     copy_ms: f64,
     sink_ms: f64,
 ) -> Result<Option<(String, Instant, f64)>, String> {
     // A press: the selection decides. Same text or none = stop; other text = read that instead.
-    let pressed = || -> Option<(String, Instant, f64)> {
+    let pressed = |inbox: &mut Inbox| -> Option<(String, Instant, f64)> {
         let t = Instant::now();
         let sel = selection().filter(|s| s.trim() != text.trim());
-        while rx.try_recv().is_ok() {}
+        inbox.pressed();
         sel.map(|s| (s, t, t.elapsed().as_secs_f64() * 1e3))
     };
     let player = rodio::Player::connect_new(sink.mixer());
@@ -238,8 +353,8 @@ fn speak(
     let mut audio = 0usize;
     let t_gen = Instant::now();
     for chunk in tts.stream(text).map_err(|e| e.to_string())? {
-        if rx.try_recv().is_ok() {
-            stop = Some(pressed());
+        if inbox.pressed() {
+            stop = Some(pressed(inbox));
             break;
         }
         let pcm = chunk.map_err(|e| e.to_string())?;
@@ -263,8 +378,8 @@ fn speak(
         );
     }
     while stop.is_none() && !player.empty() {
-        if rx.recv_timeout(Duration::from_millis(50)).is_ok() {
-            stop = Some(pressed());
+        if inbox.press_within(Duration::from_millis(50)) {
+            stop = Some(pressed(inbox));
         }
     }
     player.stop();

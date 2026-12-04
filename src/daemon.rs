@@ -83,12 +83,22 @@ pub enum Ev {
     PickFiles(bool),
     /// One picked file done: (file name, the .txt written) or what went wrong.
     FileSaved(Result<(String, std::path::PathBuf), String>),
+    /// macOS, tray "Voice a file": pick text files, each one voiced (as Opus if true, else WAV), saved where asked.
+    PickTextFiles(bool),
+    /// Voice a text (file name, text) with the read-aloud model -> mono samples and their rate.
+    VoiceText(String, String, tokio::sync::oneshot::Sender<Result<(Vec<f32>, u32), String>>),
+    /// One text file voiced and saved: (file name, the audio file written) or what went wrong.
+    VoiceSaved(Result<(String, std::path::PathBuf), String>),
     /// The one-time GPU optimization (sweep): share done, 0..1.
     SweepProgress(f64),
     /// The sweep finished; the model stays loaded. Ok = load/sweep info.
     Swept(Result<String, String>),
     /// The speak shortcut was pressed (read the selection aloud, or stop).
     Speak,
+    /// macOS: a read-aloud press handled to the end (the read finished or stopped, or nothing to read).
+    SpeakDone,
+    /// A text voiced (or failed): one less voicing running.
+    VoiceDone,
     /// Something the text-to-speech thread wants to tell (title, body).
     SpeakNotice(String, String),
     /// A command from the control socket (`dictation start` etc.): the reply (one JSON line) goes back on the sender.
@@ -349,6 +359,8 @@ struct Tray {
     progress: Option<u32>,
     /// While a file is read before transcribing: (its name, percent done).
     reading: Option<(String, u32)>,
+    /// macOS: a text file being voiced (name, % done).
+    voicing: Option<(String, u32)>,
     /// Takes (not files) waiting for or being transcribed: the recording window shows for those only.
     takes: usize,
     /// Permissions the system withholds (crate::perms): tray lines that open their settings page.
@@ -376,6 +388,7 @@ impl Tray {
         }
         match self.state {
             State::NoModel => "No model yet — download it under Dictation model".into(),
+            State::Idle | State::Transcribing if let Some((name, pct)) = &self.voicing => format!("Voicing {name}… {pct}%"),
             State::Idle | State::Transcribing if let Some((name, pct)) = &self.reading => format!("Reading {name}… {pct}%"),
             State::Idle => format!("Ready{key}"),
             State::Starting => "Starting the microphone…".into(),
@@ -684,6 +697,16 @@ impl tray::Model for Tray {
                     },
                 ],
             },
+        ]);
+        #[cfg(target_os = "macos")]
+        items.push(Sub {
+            label: "Voice a file".into(),
+            items: vec![
+                Action { label: "As WAV (.wav)…".into(), enabled: self.voicing.is_none(), click: self.send(|| Ev::PickTextFiles(false)) },
+                Action { label: "As Opus (.opus)…".into(), enabled: self.voicing.is_none(), click: self.send(|| Ev::PickTextFiles(true)) },
+            ],
+        });
+        items.extend([
             Separator,
             Sub {
                 label: "Dictation model".into(),
@@ -947,6 +970,31 @@ async fn socket_task(tx: mpsc::UnboundedSender<Ev>, status: tokio::sync::watch::
                     }
                     .to_string())
                 }
+                // "voice-wav <path>" / "voice-opus <path>" -> the audio written next to the text file -> {"file": ...}
+                l if l.starts_with("voice-wav ") || l.starts_with("voice-opus ") => {
+                    let (cmd, path) = l.split_once(' ').unwrap();
+                    let (opus, path) = (cmd == "voice-opus", std::path::PathBuf::from(path));
+                    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let r = match read_text(&path) {
+                        Ok(text) => {
+                            let (reply, back) = tokio::sync::oneshot::channel();
+                            match tx.send(Ev::VoiceText(name, text, reply)) {
+                                Ok(()) => back.await.unwrap_or_else(|_| Err("the app stopped".into())),
+                                Err(_) => Err("the app is shutting down".into()),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    let r = r.and_then(|audio| {
+                        let out = free_name(&path.with_extension(if opus { "opus" } else { "wav" }));
+                        write_audio(&out, &audio, opus).map(|()| out)
+                    });
+                    Ok(match r {
+                        Ok(out) => serde_json::json!({ "file": out }),
+                        Err(e) => serde_json::json!({ "error": e }),
+                    }
+                    .to_string())
+                }
                 _ => Ok("unknown command".to_string()),
             }
             .unwrap_or_else(|_| "shutting down".into());
@@ -1034,6 +1082,78 @@ async fn pick_files(tx: mpsc::UnboundedSender<Ev>, srt: bool) {
     }
 }
 
+/// The text of a file to voice (UTF-8; invalid bytes replaced).
+fn read_text(path: &std::path::Path) -> Result<String, String> {
+    let b = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
+/// The voiced audio into `out`: Opus if `opus`, else WAV.
+fn write_audio(out: &std::path::Path, (pcm, rate): &(Vec<f32>, u32), opus: bool) -> Result<(), String> {
+    if opus { crate::media::write_opus(out, pcm, *rate) } else { crate::media::write_wav(out, pcm, *rate) }
+}
+
+/// Tray "Voice a file", like pick_files the other way: pick text files, voice them all (failures reported as they
+/// happen), then one save dialog (several files: a folder); each saved file is shown in the file manager.
+async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool) {
+    use std::path::PathBuf;
+    let picker = rfd::FileDialog::new()
+        .set_title("Voice text files")
+        .add_filter("Text", &["txt", "md", "text"])
+        .add_filter("All files", &["*"]);
+    let files = dialog(move || picker.pick_files()).await.unwrap_or_default();
+    let ext = if opus { "opus" } else { "wav" };
+    let file_name = |p: &std::path::Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let mut done: Vec<(PathBuf, (Vec<f32>, u32))> = Vec::new();
+    for path in files {
+        let name = file_name(&path);
+        let r = match read_text(&path) {
+            Ok(text) => {
+                let (reply, back) = tokio::sync::oneshot::channel();
+                if tx.send(Ev::VoiceText(name.clone(), text, reply)).is_err() {
+                    return;
+                }
+                back.await.unwrap_or_else(|_| Err("the app stopped".into()))
+            }
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(audio) => done.push((path, audio)),
+            Err(e) => {
+                let _ = tx.send(Ev::VoiceSaved(Err(format!("{name}: {e}"))));
+            }
+        }
+    }
+    let Some((first, _)) = done.first() else { return };
+    let start = first.parent().map(PathBuf::from).unwrap_or_default();
+    let out_name = |p: &std::path::Path| file_name(&p.with_extension(ext));
+    let dest: Vec<PathBuf> = if let [(one, _)] = done.as_slice() {
+        let saver = rfd::FileDialog::new()
+            .set_title("Audio ready: save as")
+            .set_directory(&start)
+            .set_file_name(out_name(one))
+            .add_filter(if opus { "Opus audio" } else { "WAV audio" }, &[ext]);
+        match dialog(move || saver.save_file()).await {
+            Some(t) => vec![t],
+            None => return eprintln!("voice: not saved (cancelled)"),
+        }
+    } else {
+        let folder = rfd::FileDialog::new().set_title(format!("{} audio files ready: choose a folder", done.len())).set_directory(&start);
+        let Some(dir) = dialog(move || folder.pick_folder()).await else { return eprintln!("voice: not saved (cancelled)") };
+        done.iter().map(|(p, _)| free_name(&dir.join(out_name(p)))).collect()
+    };
+    for ((path, audio), out) in done.into_iter().zip(dest) {
+        let name = file_name(&path);
+        let r = write_audio(&out, &audio, opus).map_err(|e| format!("{name}: {}: {e}", out.display()));
+        if r.is_ok() {
+            if let Err(e) = reveal(&out) {
+                eprintln!("open {}: {e}", out.display());
+            }
+        }
+        let _ = tx.send(Ev::VoiceSaved(r.map(|_| (name, out))));
+    }
+}
+
 /// Show a file in the file manager (selected where the OS can: macOS Finder, Windows Explorer; Linux: its folder).
 fn reveal(p: &std::path::Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -1045,7 +1165,7 @@ fn reveal(p: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// `p`, or "<stem> (2).txt", "(3)", ... if taken.
-fn free_name(p: &std::path::Path) -> std::path::PathBuf {
+pub fn free_name(p: &std::path::Path) -> std::path::PathBuf {
     let stem = p.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let ext = p.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
     let mut n = 1;
@@ -1194,6 +1314,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         sweep: 0,
         progress: None,
         reading: None,
+        voicing: None,
         takes: 0,
         login: crate::login::enabled(),
         cli: crate::cli::enabled(),
@@ -1391,6 +1512,27 @@ async fn main_loop(
     let mut done_no = 0u64; // numbers finished takes for the recording window's done mark
     let mut files = 0usize; // files queued in the engine (also counted in `busy`)
     let mut reading = false; // a file is being read before it's transcribed
+    // One thing at a time: dictation, read aloud, voicing a file, transcribing a file (busy_with!).
+    let mut speaking = false; // read aloud: a press forwarded, not yet SpeakDone
+    let mut voicing = 0usize; // texts being voiced (a file, from the tray or `dictation voice`)
+    // What runs now (None: nothing), as a notification line.
+    macro_rules! busy_with {
+        () => {
+            if rec.is_some() {
+                Some("Dictation is recording")
+            } else if busy > files {
+                Some("Dictation is transcribing a take")
+            } else if files > 0 || reading {
+                Some("A file is being transcribed")
+            } else if speaking {
+                Some("Reading aloud")
+            } else if voicing > 0 {
+                Some("A file is being voiced")
+            } else {
+                None
+            }
+        };
+    }
     // Their audio at the microphone's own rate (with that rate), for the full-quality copy saved with the take.
     let mut full: std::collections::VecDeque<(Vec<f32>, u32, String)> = Default::default();
     let mut downloading = false;
@@ -1403,9 +1545,15 @@ async fn main_loop(
     #[cfg(target_os = "macos")]
     let speak = {
         let tx = tx.clone();
-        crate::tts::spawn(move |title, body| {
-            let _ = tx.send(Ev::SpeakNotice(title.into(), body.into()));
-        })
+        let done = tx.clone();
+        crate::tts::spawn(
+            move |title, body| {
+                let _ = tx.send(Ev::SpeakNotice(title.into(), body.into()));
+            },
+            move || {
+                let _ = done.send(Ev::SpeakDone);
+            },
+        )
     };
     let mut last_text = String::new(); // the last take's text (`dictation status`, `dictation stop`)
     let mut last_error = String::new(); // why the last take failed ("" = it didn't)
@@ -1532,8 +1680,8 @@ async fn main_loop(
         match ev {
             // A take during a file would wait in the queue behind it, its text pasted minutes later wherever the
             // focus is then: no takes until the file is done.
-            Ev::Toggle if rec.is_none() && (files > 0 || reading) => {
-                notice.show("Transcribing a file", "Dictation is available again when it's done; progress is in the tray menu.", "dialog-information").await
+            Ev::Toggle if rec.is_none() && busy == files && let Some(what) = busy_with!() => {
+                notice.show(what, "Dictation is available again when it's done; progress is in the tray menu.", "dialog-information").await
             }
             Ev::Toggle => match (state, rec.take()) {
                 (State::Idle | State::Transcribing, None) if cfg.microphone != audio::SYSTEM_AUDIO && !crate::perms::microphone_allowed() => {
@@ -1697,6 +1845,9 @@ async fn main_loop(
                 })
                 .await;
             }
+            Ev::File(_, _, reply) if busy_with!().is_some_and(|w| w != "A file is being transcribed") => {
+                let _ = reply.send(Err(format!("{}; try again when it's done", busy_with!().unwrap_or_default())));
+            }
             Ev::File(x, srt, reply) => {
                 if matches!(state, State::NoModel | State::Optimizing) {
                     let why = if state == State::NoModel { "no model yet: download it from the tray menu" } else { if ane { "still preparing for the Neural Engine (see the tray menu); try again when it's done" } else { "still tuning for the GPU (see the tray menu); try again when it's done" } };
@@ -1715,9 +1866,62 @@ async fn main_loop(
                     last_used = Instant::now();
                 }
             }
-            Ev::PickFiles(srt) => {
-                tokio::spawn(pick_files(tx.clone(), srt));
+            Ev::PickFiles(srt) => match busy_with!() {
+                None | Some("A file is being transcribed") => drop(tokio::spawn(pick_files(tx.clone(), srt))),
+                Some(what) => notice.show(what, "Transcribing a file is available again when it's done.", "dialog-information").await,
+            },
+            Ev::PickTextFiles(opus) => match busy_with!() {
+                None | Some("A file is being voiced") => drop(tokio::spawn(pick_text_files(tx.clone(), opus))),
+                Some(what) => notice.show(what, "Voicing a file is available again when it's done.", "dialog-information").await,
+            },
+            Ev::VoiceText(_, _, reply) if busy_with!().is_some_and(|w| w != "A file is being voiced") => {
+                let _ = reply.send(Err(format!("{}; try again when it's done", busy_with!().unwrap_or_default())));
             }
+            Ev::VoiceText(name, text, reply) => {
+                #[cfg(target_os = "macos")]
+                {
+                    voicing += 1;
+                    let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                    let (job_reply, back) = tokio::sync::oneshot::channel();
+                    let voice = crate::tts::by_id(&cfg.speak_model);
+                    let job = crate::tts::TextJob { voice, text, progress: progress.clone(), reply: job_reply };
+                    if speak.send(crate::tts::Msg::Text(job)).is_err() {
+                        voicing -= 1;
+                        let _ = reply.send(Err("the voice thread stopped".into()));
+                    } else {
+                        // Progress in the tray until it's done, then the result goes back.
+                        let (tray, tx) = (tray.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let mut back = back;
+                            let r = loop {
+                                let pct = progress.load(Ordering::Relaxed) / 10;
+                                let n = name.clone();
+                                tray.update(move |t: &mut Tray| t.voicing = Some((n, pct))).await;
+                                tokio::select! {
+                                    r = &mut back => break r.unwrap_or_else(|_| Err("the voice thread stopped".into())),
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                }
+                            };
+                            tray.update(|t: &mut Tray| t.voicing = None).await;
+                            let _ = tx.send(Ev::VoiceDone);
+                            let _ = reply.send(r);
+                        });
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = (name, text, reply.send(Err("voicing files is macOS only for now".into())));
+            }
+            Ev::VoiceSaved(r) => match r {
+                Ok((name, out)) => {
+                    println!("voice: {name} -> {}", out.display());
+                    let shown = out.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    notice.show(&format!("Voiced {name}"), &format!("Saved as {shown}"), "dialog-ok").await;
+                }
+                Err(e) => {
+                    eprintln!("voice: {e}");
+                    notice.show("File not voiced", &e, "dialog-error").await
+                }
+            },
             Ev::FileSaved(r) => match r {
                 Ok((name, txt)) => {
                     println!("file: {name} -> {}", txt.display());
@@ -1809,10 +2013,17 @@ async fn main_loop(
                 }
             }
             Ev::Tick => {}
-            Ev::Speak => {
-                #[cfg(target_os = "macos")]
-                let _ = speak.send(crate::tts::by_id(&cfg.speak_model));
-            }
+            Ev::Speak => match busy_with!() {
+                // The read itself: the shortcut stops or switches it (src/tts.rs).
+                None | Some("Reading aloud") => {
+                    speaking = true;
+                    #[cfg(target_os = "macos")]
+                    let _ = speak.send(crate::tts::Msg::Press(crate::tts::by_id(&cfg.speak_model)));
+                }
+                Some(what) => notice.show(what, "Read aloud is available again when it's done.", "dialog-information").await,
+            },
+            Ev::SpeakDone => speaking = false,
+            Ev::VoiceDone => voicing = voicing.saturating_sub(1),
             Ev::SpeakNotice(title, body) => notice.show(&title, &body, "dialog-information").await,
             Ev::UnloadNow => {
                 if rec.is_none() && busy == 0 && mem == Mem::Loaded {

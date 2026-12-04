@@ -7,6 +7,7 @@
 //!                        AI agents; get/set work on config.toml when the app isn't running), see HELP
 //!   dictation transcribe [--srt] <file>...   text (or subtitles, .srt format) of audio/video files on stdout (by
 //!                        the running app if there is one, else loads the model itself)
+//!   dictation voice [--opus] <file>...   macOS: text files read aloud into .wav (.opus) files next to them
 //!   dictation sweep      compile (and tune, if enabled) GPU kernels for every take length ahead of time. The tray
 //!                        app does this by itself (once per GPU, again only after Cargo.lock or rustc change).
 //!                        Not on macOS (no GPU path).
@@ -105,6 +106,55 @@ fn run_here(p: &PathBuf, srt: bool, local: &mut Option<asr::Asr>) -> Result<Stri
     let text = if srt { dictation::subtitles::srt(&a.run_words(&x)?.0) } else { a.run(&x)?.0 };
     eprintln!("{:.1} s of audio in {:.1} s", x.len() as f64 / RATE as f64, t.elapsed().as_secs_f64());
     Ok(text)
+}
+
+/// Voice text files with the read-aloud model: each one's audio written next to it (WAV, or Opus), its path printed.
+/// The running app does the work if it's there, else this process loads the voice model (macOS only).
+fn voice(files: &[&str], opus: bool) -> Result<(), String> {
+    let mut failed = false;
+    for f in files {
+        let r = Path::new(f).canonicalize().map_err(|e| format!("{f}: {e}")).and_then(|p| {
+            let cmd = if opus { "voice-opus" } else { "voice-wav" };
+            match daemon::request(&format!("{cmd} {}", p.display()), None) {
+                Ok(line) => {
+                    let v: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                    match v["file"].as_str() {
+                        Some(out) => Ok(out.to_string()),
+                        None => Err(format!("{f}: {}", v["error"].as_str().unwrap_or(&line))),
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Err(_) => voice_here(&p, opus).map_err(|e| format!("{f}: {e}")),
+                #[cfg(not(target_os = "macos"))]
+                Err(_) => Err("voicing files is macOS only for now".to_string()),
+            }
+        });
+        match r {
+            Ok(out) => println!("{out}"),
+            Err(e) => {
+                eprintln!("{e}");
+                failed = true;
+            }
+        }
+    }
+    match (failed, files.len()) {
+        (false, _) => Ok(()),
+        (true, 1) => Err(String::new()), // its error is printed already
+        (true, _) => Err("some files were not voiced".into()),
+    }
+}
+
+/// The app isn't running: voice in this process (the model loads for each file; files are usually few).
+#[cfg(target_os = "macos")]
+fn voice_here(p: &Path, opus: bool) -> Result<String, String> {
+    let text = String::from_utf8_lossy(&std::fs::read(p).map_err(|e| e.to_string())?).into_owned();
+    let voice = dictation::tts::by_id(&Config::load().speak_model);
+    let t = std::time::Instant::now();
+    let (pcm, rate) = dictation::tts::voice_here(voice, &text, &std::sync::atomic::AtomicU32::new(0))?;
+    eprintln!("{:.1} s of audio in {:.1} s", pcm.len() as f64 / rate as f64, t.elapsed().as_secs_f64());
+    let out = dictation::daemon::free_name(&p.with_extension(if opus { "opus" } else { "wav" }));
+    if opus { media::write_opus(&out, &pcm, rate) } else { media::write_wav(&out, &pcm, rate) }?;
+    Ok(out.display().to_string())
 }
 
 const NOT_RUNNING: &str = "Dictation is not running (start it with `dictation`).";
@@ -248,6 +298,10 @@ usage:
                                  mp4, mov, mkv, webm (the sound track). Uses the running app if there is one, else
                                  loads the model itself. Progress and errors go to stderr, the text to stdout.
   dictation transcribe --srt <file>...   the same as subtitles (.srt) with timings
+  dictation voice <file>...      macOS: read text files aloud into audio files with the read-aloud voice model,
+                                 each one's .wav written next to it (\" (2)\" added if the name is taken), its path
+                                 printed. Uses the running app if there is one, else loads the voice model itself
+  dictation voice --opus <file>...   the same as Opus (.opus; ~8x smaller, QuickTime can't play it)
   dictation toggle               start / stop a take in the running app (for a custom shortcut)
 
 controlling the running app (replies are JSON on stdout; errors on stderr with exit code 1):
@@ -324,6 +378,8 @@ fn main() {
         ["sweep", "full"] => sweep(true).map_err(Into::into),
         ["transcribe", "--srt", files @ ..] if !files.is_empty() => transcribe(files, true).map_err(Into::into),
         ["transcribe", files @ ..] if !files.is_empty() => transcribe(files, false).map_err(Into::into),
+        ["voice", "--opus", files @ ..] if !files.is_empty() => voice(files, true).map_err(Into::into),
+        ["voice", files @ ..] if !files.is_empty() => voice(files, false).map_err(Into::into),
         _ => Err(format!("{HELP}\n(unknown arguments: {})", args.join(" ")).into()),
     };
     if let Err(e) = r {

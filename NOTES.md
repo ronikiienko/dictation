@@ -1810,6 +1810,14 @@ changed: on Linux the kernel cache key changes (one re-sweep).
   `dictation set`). macOS doesn't refuse a key another app registered (RegisterEventHotKey returned 0 for a key held
   by another process, -9878 only for a duplicate in the same process), so clashes with other apps go unnoticed;
   macOS's own shortcuts could be read from its settings (not done). Modifier-only shortcuts would need an event tap.
+- Voice a file (2026-12-04): tray "Voice a file" (As WAV / As Opus) and `dictation voice [--opus] <file>...`: a
+  text file voiced line by line in the read-aloud thread (tts::Msg::Text; no second model copy; progress = share of
+  the text done), saved like transcribed files (dialog; the command writes next to the file). 3320 chars -> 169.6 s
+  of audio in ~13.5 s on the M1 CPU; WAV and Opus transcribed back word for word.
+- One thing at a time (2026-12-04, user's decision): dictation (recording or transcribing a take), read aloud,
+  voicing a file, transcribing a file. Starting another is refused with a notification naming what runs (commands
+  get it as an error); only the same feature's own controls act on what runs. Gap left: between two files of a
+  tray batch nothing counts as running.
 - Read-aloud key with C (Ctrl+Option+C, 2026-12-04): half the Cmd+C fallbacks copied nothing; the copy now also
   waits for C to be up (the shortcut's C still down spoiled the simulated one).
 - Delay after the copy (2026-12-04): was model load ~150 ms + voice priming ~180 ms (ptts primes a voice on its first
