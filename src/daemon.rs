@@ -367,6 +367,8 @@ struct Tray {
     reading: Option<(String, u32)>,
     /// macOS: a text file being voiced (name, % done).
     voicing: Option<(String, u32)>,
+    /// Read aloud runs (a press forwarded until its read is done): the recording window shows it.
+    speaking: bool,
     /// A file job runs: the label of the item that stops it.
     stop_label: Option<&'static str>,
     /// Takes (not files) waiting for or being transcribed: the recording window shows for those only.
@@ -606,6 +608,7 @@ impl tray::Model for Tray {
             _ if !self.cfg.overlay => View::Hidden,
             State::Starting => View::Starting,
             State::Recording => View::Recording,
+            _ if self.speaking => View::Speaking,
             State::Transcribing if self.takes > 0 => View::Transcribing(self.progress),
             State::Idle if let Some((o, n)) = self.done => View::Done(o, n),
             _ => View::Hidden,
@@ -1405,6 +1408,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         reading: None,
         voicing: None,
         stop_label: None,
+        speaking: false,
         takes: 0,
         login: crate::login::enabled(),
         cli: crate::cli::enabled(),
@@ -2387,6 +2391,7 @@ async fn main_loop(
                 t.job_since = Some(Instant::now());
             }
             t.stop_label = stop_label;
+            t.speaking = speaking;
         })
         .await;
         let _ = status_tx.send(status!().to_string());

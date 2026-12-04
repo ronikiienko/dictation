@@ -313,6 +313,33 @@ fn reader(mut inbox: Inbox, report: impl Fn(&str, &str), done: impl Fn()) {
     }
 }
 
+/// Audio for the player that hands each sample to the recording window's bars as the sound output takes it.
+struct Metered<S>(S);
+
+impl<S: rodio::Source> Iterator for Metered<S> {
+    type Item = rodio::Sample;
+    fn next(&mut self) -> Option<rodio::Sample> {
+        let v = self.0.next()?;
+        crate::overlay::level(v);
+        Some(v)
+    }
+}
+
+impl<S: rodio::Source> rodio::Source for Metered<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.0.current_span_len()
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        self.0.channels()
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.0.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.0.total_duration()
+    }
+}
+
 /// Load a downloaded voice model.
 fn load(voice: &Voice) -> Result<ptts::synth::Synth, String> {
     use ptts::checkpoint::{Checkpoint, ResolveOptions};
@@ -389,7 +416,7 @@ fn speak(
             );
         }
         audio += pcm.len();
-        player.append(rodio::buffer::SamplesBuffer::new(std::num::NonZero::<u16>::MIN, rate, pcm));
+        player.append(Metered(rodio::buffer::SamplesBuffer::new(std::num::NonZero::<u16>::MIN, rate, pcm)));
     }
     if stop.is_none() {
         println!(

@@ -13,6 +13,8 @@ pub enum View {
     Starting,
     /// Bars following the microphone's loudness.
     Recording,
+    /// Read aloud: blue bars following the voice as it plays (flat until it starts).
+    Speaking,
     /// The take is being transcribed: pulsing dots, or a progress line (percent) for takes over 30 s.
     Transcribing(Option<u32>),
     /// The take is done (its number, so it shows once): a mark for [`DONE_FOR`], then the overlay hides itself.
@@ -53,15 +55,21 @@ const STEP: Duration = Duration::from_millis(50);
 /// bits, so fetch_max works on them.
 static PEAK: AtomicU32 = AtomicU32::new(0);
 
-/// From the microphone callback: the loudest sample of a block.
+/// From the microphone callback (the loudest sample of a block), or read aloud's output (each sample as it's played).
 pub fn level(peak: f32) {
     PEAK.fetch_max(peak.abs().to_bits(), Ordering::Relaxed);
 }
 
-/// Peak -> bar height 0..1: -50 dBFS (room noise) .. -10 dBFS (loud speech).
-fn norm(peak: f32) -> f32 {
+/// Peak -> bar height 0..1 for what the view shows. The microphone: -50 dBFS (room noise) .. -10 dBFS (loud speech).
+/// Read aloud's voice (Phonon 31m, 50 ms peaks measured: median -16 dBFS, 90% -10, max -7): -40 .. -6.
+fn norm(view: View, peak: f32) -> f32 {
+    let (lo, hi) = match view {
+        View::Recording => (-50.0, -10.0),
+        View::Speaking => (-40.0, -6.0),
+        _ => return 0.0,
+    };
     let db = 20.0 * peak.max(1e-6).log10();
-    ((db + 50.0) / 40.0).clamp(0.0, 1.0)
+    ((db - lo) / (hi - lo)).clamp(0.0, 1.0)
 }
 
 /// Keeps the bars and draws frames.
@@ -95,7 +103,7 @@ impl Painter {
         if v == self.view {
             return false;
         }
-        if matches!(v, View::Starting) || (matches!(v, View::Recording) && !matches!(self.view, View::Starting)) {
+        if matches!(v, View::Starting | View::Speaking) || (matches!(v, View::Recording) && !matches!(self.view, View::Starting)) {
             self.bars = [0.0; BARS];
             PEAK.store(0, Ordering::Relaxed);
         }
@@ -137,7 +145,7 @@ impl Painter {
             self.last_step += STEP;
             let peak = f32::from_bits(PEAK.swap(0, Ordering::Relaxed));
             self.bars.rotate_left(1);
-            self.bars[BARS - 1] = if self.view == View::Recording { norm(peak) } else { 0.0 };
+            self.bars[BARS - 1] = norm(self.view, peak);
         }
         let (w, h) = (WIDTH * scale, HEIGHT * scale);
         let mut px = Pixmap::new(w.ceil() as u32, h.ceil() as u32)?;
@@ -160,7 +168,7 @@ impl Painter {
         let white = |a: u8| rgba(255, 255, 255, a);
         match self.view {
             View::Hidden => {}
-            View::Starting | View::Recording => {
+            View::Starting | View::Recording | View::Speaking => {
                 let (bw, gap) = (3.5, 3.0);
                 let total = BARS as f32 * bw + (BARS - 1) as f32 * gap;
                 let x0 = (WIDTH - total) / 2.0;
@@ -170,7 +178,7 @@ impl Painter {
                 // Smooth scrolling: the row slides left between steps, the incoming bar (right end) follows the
                 // loudest sample so far in this step; it becomes the newest bar at the next step.
                 let frac = (now.duration_since(self.last_step).as_secs_f32() / STEP.as_secs_f32()).min(1.0);
-                let live = if self.view == View::Recording { norm(f32::from_bits(PEAK.load(Ordering::Relaxed))) } else { 0.0 };
+                let live = norm(self.view, f32::from_bits(PEAK.load(Ordering::Relaxed)));
                 for (i, &v) in self.bars.iter().chain(std::iter::once(&live)).enumerate() {
                     let x = x0 + (i as f32 - frac) * (bw + gap);
                     let cx = x + bw / 2.0;
@@ -181,8 +189,10 @@ impl Painter {
                     let k = (dx / (r - x0 - bw / 2.0)).clamp(0.0, 1.0);
                     let fade = 1.0 - 0.65 * k * k * (3.0 - 2.0 * k);
                     let a = (alpha as f32 * fade) as u8;
+                    // Read aloud in blue: the app speaking, not listening.
+                    let color = if self.view == View::Speaking { rgba(110, 175, 255, a) } else { white(a) };
                     if let Some(p) = rounded(x, (HEIGHT - bh) / 2.0, bw, bh, bw / 2.0) {
-                        px.fill_path(&p, &white(a), FillRule::Winding, t, None);
+                        px.fill_path(&p, &color, FillRule::Winding, t, None);
                     }
                 }
             }
