@@ -225,7 +225,11 @@ fn set(key: &str, value: &str) -> Result<(), String> {
             Ok(())
         }
         Err(e) if e == NOT_RUNNING => {
-            let new = dictation::control::set(&Config::load(), key, value)?;
+            let old = Config::load();
+            let mut new = dictation::control::set(&old, key, value)?;
+            if let Some(note) = new.free_moved_key(&old) {
+                eprintln!("{note}");
+            }
             new.save().map_err(|e| format!("config.toml: {e}"))?;
             print_json(&serde_json::json!({"saved": true, "running": false}));
             Ok(())

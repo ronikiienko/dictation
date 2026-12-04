@@ -50,8 +50,15 @@ pub trait Model: Send + 'static {
     fn overlay(&self) -> crate::overlay::View {
         crate::overlay::View::Hidden
     }
-    /// Registering `hotkey()` worked, or why not (taken by another app, not a valid key).
+    /// Registering `hotkey()` worked, or why not (not a valid key, or already registered by this app; macOS doesn't refuse keys other apps hold).
     fn hotkey_result(&self, _key: &str, _result: Result<(), String>) {}
+    /// macOS/Windows: a second global shortcut, read the selection aloud ("" = none).
+    fn speak_hotkey(&self) -> String {
+        String::new()
+    }
+    fn speak_pressed(&self) {}
+    /// Registering `speak_hotkey()` failed (why); Ok is not reported.
+    fn speak_hotkey_result(&self, _key: &str, _result: Result<(), String>) {}
 }
 
 /// Show the tray on this (the main) thread and run `app` on a new thread with a handle to update it. Returns when
@@ -79,6 +86,11 @@ mod imp {
     }
 
     impl<M: Model> Handle<M> {
+        /// No key picker on Linux (the desktop's settings own the shortcut).
+        pub fn pick_key(&self, _title: String, done: impl FnOnce(Option<String>) + Send + 'static) {
+            done(None)
+        }
+
         /// Change the model; the tray redraws. None once the tray is gone.
         pub async fn update<R: Send + 'static>(&self, f: impl FnOnce(&mut M) -> R + Send + 'static) -> Option<R> {
             self.0
@@ -217,6 +229,35 @@ mod imp {
         Done,
         /// The screen refreshed while the recording window shows (macOS: its display link).
         Frame,
+        /// Open the key picker (window title, what to do with the key pressed; None = cancelled).
+        PickKey(String, Box<dyn FnOnce(Option<String>) + Send>),
+    }
+
+    /// The key picker: a small window that takes the next key combination. The global shortcuts are off meanwhile.
+    struct Picker {
+        window: tao::window::Window,
+        title: String,
+        mods: tao::keyboard::ModifiersState,
+        done: Box<dyn FnOnce(Option<String>) + Send>,
+    }
+
+    /// The shortcut for `code` with `mods` held, as config.toml writes it ("Ctrl+Alt+V"; a key alone is allowed, it
+    /// then stops typing that key everywhere). Err(None) = a modifier alone, wait for more; Err(Some(why)) = not usable.
+    fn key_text(code: tao::keyboard::KeyCode, mods: tao::keyboard::ModifiersState) -> Result<String, Option<&'static str>> {
+        let name = format!("{code:?}");
+        if ["Shift", "Control", "Alt", "Super", "Meta", "Hyper", "Fn", "CapsLock"].iter().any(|m| name.starts_with(m)) {
+            return Err(None);
+        }
+        let key = name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")).unwrap_or(&name);
+        let mut parts = Vec::new();
+        for (on, m) in [(mods.control_key(), "Ctrl"), (mods.alt_key(), "Alt"), (mods.shift_key(), "Shift"), (mods.super_key(), "Cmd")] {
+            if on {
+                parts.push(m);
+            }
+        }
+        parts.push(key);
+        let text = parts.join("+");
+        text.parse::<HotKey>().map(|_| text).map_err(|_| Some("That key can't be a shortcut"))
     }
 
     /// Updates the tray from any thread (by sending the change to the main thread).
@@ -238,6 +279,11 @@ mod imp {
                 return None;
             }
             rx.await.ok()
+        }
+
+        /// Ask for a key combination in a small window (title = what it's for); `done` gets it, or None if cancelled.
+        pub fn pick_key(&self, title: String, done: impl FnOnce(Option<String>) + Send + 'static) {
+            self.send(Ev::PickKey(title, Box::new(done)));
         }
 
         fn send(&self, ev: Ev<M>) -> bool {
@@ -278,7 +324,8 @@ mod imp {
         })?;
 
         let mut tray: Option<TrayIcon> = None;
-        let mut keys = Keys { manager: None, registered: None };
+        let mut keys = Keys { manager: None, registered: None, speak: None };
+        let mut picker: Option<Picker> = None;
         let mut shown = Shown::default();
         let mut clicks: HashMap<MenuId, Click> = HashMap::new();
         #[cfg(target_os = "macos")]
@@ -313,8 +360,67 @@ mod imp {
                         Err(e) => log::error!("recording window: {e}"),
                     }
                 }
+                Event::UserEvent(Ev::PickKey(title, done)) => {
+                    if let Some(p) = picker.take() {
+                        (p.done)(None); // one at a time: the newer one wins
+                    }
+                    let built = tao::window::WindowBuilder::new()
+                        .with_title(format!("{title} (Esc cancels)"))
+                        .with_inner_size(tao::dpi::LogicalSize::new(460.0, 60.0))
+                        .with_resizable(false)
+                        .with_always_on_top(true)
+                        .build(_target);
+                    match built {
+                        Ok(window) => {
+                            window.set_focus();
+                            keys.pause(&mut shown); // else the current shortcuts would fire instead of being picked
+                            picker = Some(Picker { window, title, mods: Default::default(), done });
+                        }
+                        Err(e) => {
+                            log::error!("key picker: {e}");
+                            done(None);
+                        }
+                    }
+                    return;
+                }
+                Event::WindowEvent { window_id, event, .. } if picker.as_ref().is_some_and(|p| p.window.id() == window_id) => {
+                    use tao::event::{ElementState, WindowEvent};
+                    use tao::keyboard::KeyCode;
+                    let p = picker.as_mut().unwrap();
+                    let result = match event {
+                        WindowEvent::ModifiersChanged(m) => {
+                            p.mods = m;
+                            return;
+                        }
+                        WindowEvent::CloseRequested => None,
+                        WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                            if event.physical_key == KeyCode::Escape && p.mods.is_empty() {
+                                None
+                            } else {
+                                match key_text(event.physical_key, p.mods) {
+                                    Ok(k) => Some(k),
+                                    Err(why) => {
+                                        if let Some(why) = why {
+                                            p.window.set_title(&format!("{why}. {} (Esc cancels)", p.title));
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        _ => return,
+                    };
+                    let p = picker.take().unwrap();
+                    drop(p.window);
+                    (p.done)(result);
+                    // falls through: keys.update registers the shortcuts again
+                }
                 Event::UserEvent(Ev::HotKey(e)) => {
-                    if keys.registered.is_some_and(|k| k.id() == e.id) {
+                    if keys.speak.is_some_and(|k| k.id() == e.id) {
+                        if e.state == HotKeyState::Pressed {
+                            model.speak_pressed();
+                        }
+                    } else if keys.registered.is_some_and(|k| k.id() == e.id) {
                         match e.state {
                             HotKeyState::Pressed => model.hotkey_pressed(),
                             HotKeyState::Released => model.hotkey_released(),
@@ -349,7 +455,9 @@ mod imp {
                 }
                 _ => return,
             }
-            keys.update(&model, &mut shown);
+            if picker.is_none() {
+                keys.update(&model, &mut shown);
+            }
             #[cfg(target_os = "macos")]
             if let Some(o) = overlay.as_mut() {
                 o.set(model.overlay());
@@ -368,28 +476,65 @@ mod imp {
         }
     }
 
-    /// The global shortcut.
+    /// The global shortcuts.
     struct Keys {
         /// Made once the loop runs; Err = the OS refused (no shortcuts then).
         manager: Option<Result<GlobalHotKeyManager, String>>,
         registered: Option<HotKey>,
+        /// Read the selection aloud.
+        speak: Option<HotKey>,
     }
 
     impl Keys {
-        /// Register the model's key if it changed (and report how that went).
+        /// Let go of both shortcuts (the key picker is open); the next `update` registers them again.
+        fn pause(&mut self, shown: &mut Shown) {
+            if let Some(Ok(manager)) = &self.manager {
+                for k in [self.speak.take(), self.registered.take()].into_iter().flatten() {
+                    let _ = manager.unregister(k);
+                }
+            }
+            shown.speak = None;
+            shown.hotkey = None;
+        }
+
+        /// Register the model's keys if they changed (and report how that went).
         fn update<M: Model>(&mut self, m: &M, shown: &mut Shown) {
             let Some(manager) = &self.manager else { return };
-            let want = m.hotkey();
-            if shown.hotkey.as_ref() == Some(&want) {
+            let (speak, want) = (m.speak_hotkey(), m.hotkey());
+            let speak_changed = shown.speak.as_ref() != Some(&speak);
+            let want_changed = shown.hotkey.as_ref() != Some(&want);
+            if !speak_changed && !want_changed {
                 return;
             }
+            shown.speak = Some(speak.clone());
             shown.hotkey = Some(want.clone());
             let manager = match manager {
                 Ok(manager) => manager,
-                Err(e) => return m.hotkey_result(&want, Err(format!("global shortcuts unavailable: {e}"))),
+                Err(e) => {
+                    if want_changed {
+                        m.hotkey_result(&want, Err(format!("global shortcuts unavailable: {e}")));
+                    }
+                    return;
+                }
             };
-            if let Some(old) = self.registered.take() {
+            // Both old keys go first: a key moved from one shortcut to the other must be free to register again.
+            if let Some(old) = self.speak.take_if(|_| speak_changed) {
                 let _ = manager.unregister(old);
+            }
+            if let Some(old) = self.registered.take_if(|_| want_changed) {
+                let _ = manager.unregister(old);
+            }
+            if speak_changed && !speak.is_empty() {
+                match speak.parse::<HotKey>().map_err(|e| e.to_string()).and_then(|k| manager.register(k).map(|()| k).map_err(|e| e.to_string())) {
+                    Ok(k) => self.speak = Some(k),
+                    Err(e) => {
+                        log::error!("speak shortcut {speak}: {e}");
+                        m.speak_hotkey_result(&speak, Err(e));
+                    }
+                }
+            }
+            if !want_changed {
+                return;
             }
             if want.is_empty() {
                 return m.hotkey_result(&want, Ok(()));
@@ -398,7 +543,7 @@ mod imp {
                 .parse::<HotKey>()
                 .map_err(|e| format!("\"{want}\" is not a valid shortcut ({e})"))
                 .and_then(|k| {
-                    manager.register(k).map_err(|e| format!("{want} is taken by another app ({e})"))?;
+                    manager.register(k).map_err(|e| format!("{want} could not be registered ({e})"))?;
                     self.registered = Some(k);
                     Ok(())
                 });
@@ -410,6 +555,7 @@ mod imp {
     #[derive(Default)]
     struct Shown {
         hotkey: Option<String>,
+        speak: Option<String>,
         icon: Option<Icon>,
         tooltip: String,
         menu: String,

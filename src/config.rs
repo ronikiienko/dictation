@@ -28,10 +28,16 @@ pub struct Config {
     /// When to free the speech model (~0.7 GB VRAM). It is loaded again when the next take starts, while you speak
     /// (~1 s).
     pub keep_loaded: KeepLoaded,
-    /// macOS/Windows: the global shortcut, e.g. "Ctrl+Alt+Space" ("" = none). Linux: set in the desktop's settings
+    /// macOS/Windows: the dictation shortcut, e.g. "Ctrl+Alt+Space" ("" = none). Linux: set in the desktop's settings
     /// (portal), so not written to config.toml there.
     #[cfg_attr(target_os = "linux", serde(skip_serializing))]
     pub shortcut: String,
+    /// macOS: the read-aloud shortcut, reads the selected text aloud (src/tts.rs; "" = off).
+    #[cfg_attr(not(target_os = "macos"), serde(skip_serializing))]
+    pub speak_shortcut: String,
+    /// macOS: the voice model that reads aloud (tts::VOICES id), downloaded from the tray menu.
+    #[cfg_attr(not(target_os = "macos"), serde(skip_serializing))]
+    pub speak_model: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -90,6 +96,8 @@ impl Default for Config {
             save_recordings: false,
             keep_loaded: KeepLoaded::OneMinute,
             shortcut: "Ctrl+Alt+Space".into(),
+            speak_shortcut: "Ctrl+Alt+R".into(),
+            speak_model: "phonon-31m-en".into(),
         }
     }
 }
@@ -99,6 +107,22 @@ pub fn path() -> PathBuf {
 }
 
 impl Config {
+    /// One key for both shortcuts: the one just set (compared with `before`) keeps it, the other is cleared.
+    /// -> a note saying which was cleared.
+    pub fn free_moved_key(&mut self, before: &Config) -> Option<String> {
+        if self.shortcut.is_empty() || self.shortcut != self.speak_shortcut {
+            return None;
+        }
+        let key = self.shortcut.clone();
+        if self.speak_shortcut != before.speak_shortcut {
+            self.shortcut.clear();
+            Some(format!("{key} now reads aloud, so dictation has no shortcut. Pick one in the tray menu."))
+        } else {
+            self.speak_shortcut.clear();
+            Some(format!("{key} now starts dictation, so read aloud has no shortcut. Pick one in the tray menu."))
+        }
+    }
+
     /// Missing file -> defaults (and writes them, so there is something to look at). A CPU-only model set to run on
     /// the GPU (e.g. an older menu allowed it) is moved to the CPU and saved; on macOS a GPU choice to the Neural
     /// Engine.

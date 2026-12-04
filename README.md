@@ -36,8 +36,9 @@ Allow pasting once (see Notes per system → Linux). Needs glibc 2.35 or newer (
 
 ## First start
 
-The app downloads the model (~740 MB; ~1.26 GB on macOS) and prepares it for your machine, which
-takes 1–2 minutes. Progress is shown in the tray menu. Later starts take about a second.
+Download the model in the tray menu: Dictation model → Download (~740 MB; ~1.26 GB on macOS). The app then
+prepares it for your machine, which takes 1–2 minutes; progress is shown in the tray menu. Later starts take about
+a second.
 
 ## Use
 
@@ -51,13 +52,13 @@ takes 1–2 minutes. Progress is shown in the tray menu. Later starts take about
   in any terminal (Linux: a link in `~/.local/bin`; macOS: a link in `/usr/local/bin`, asks for your password;
   Windows: the app's folder added to your Path). Untick to remove it. Handy for scripts and AI agents.
 - The model takes ~900 MB of memory while loaded (~1.2 GB on the Neural Engine). By default it's unloaded 1 minute
-  after the last take, and the next take loads it again in about a second. Tray menu → Keep model loaded.
+  after the last take, and the next take loads it again in about a second. Tray menu → Keep dictation model loaded.
 - Settings, models and saved recordings are in one folder: `~/.local/share/dictation/` on Linux,
   `~/Library/Application Support/dictation/` on macOS. Delete it to remove everything.
 
 ## Which model to pick
 
-Tray menu → Model. Switching restarts the app.
+Tray menu → Dictation model. Switching restarts the app.
 
 - **Parakeet Ultra on the GPU** (default on Linux and Windows): the most accurate.
 - **Parakeet Ultra — Neural Engine** (default on macOS): same accuracy.

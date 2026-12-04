@@ -238,7 +238,7 @@ pub fn download(m: &ModelInfo, p: &Arc<Progress>) -> Result<(), String> {
 }
 
 /// One file into `part` (resuming), SHA-256 checked. `before`: bytes of earlier files, for the progress.
-fn fetch(f: &File, part: &std::path::Path, before: u64, p: &Arc<Progress>) -> Result<(), String> {
+pub fn fetch(f: &File, part: &std::path::Path, before: u64, p: &Arc<Progress>) -> Result<(), String> {
     let mut have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     if have > f.size {
         have = 0;

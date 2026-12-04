@@ -40,6 +40,17 @@ pub fn get(cfg: &Config) -> Value {
     if cfg!(gpu) {
         choices["gpu"] = json!({"values": gpus, "note": "\"\" = automatic (the fastest)"});
     }
+    if cfg!(target_os = "macos") {
+        choices["speak_shortcut"] = json!("reads the selected text aloud, e.g. \"Ctrl+Alt+R\"; \"\" = off");
+        #[cfg(target_os = "macos")]
+        {
+            let voices: Vec<Value> = crate::tts::VOICES
+                .iter()
+                .map(|v| json!({"id": v.id, "name": v.name, "runs_on": v.runs_on, "downloaded": v.installed(), "size_mb": v.size_mb()}))
+                .collect();
+            choices["speak_model"] = json!({"values": voices, "note": "download it from the tray menu (Read aloud model)"});
+        }
+    }
     if !cfg!(target_os = "linux") {
         choices["shortcut"] = json!("e.g. \"Ctrl+Alt+Space\", \"F9\"; \"\" = none");
     }
@@ -93,6 +104,13 @@ pub fn set(cfg: &Config, key: &str, value: &str) -> Result<Config, String> {
             }
             if !c.cpu && !m.ane && !(m.gpu && cfg!(gpu)) {
                 return Err(format!("{} runs on the CPU only here", m.name));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        "speak_model" => {
+            if !crate::tts::VOICES.iter().any(|v| v.id == value) {
+                let ids: Vec<&str> = crate::tts::VOICES.iter().map(|v| v.id).collect();
+                return Err(format!("speak_model: one of {ids:?}"));
             }
         }
         "gpu" if !value.is_empty() => {

@@ -1789,6 +1789,68 @@ Another app holding ~3 GB of the 4 GB made the model load (at the take's start) 
   <150 MiB free. Tested only Linux + NVIDIA; the code is CubeCL-level, not driver-specific. macOS (no GPU path, unified
   memory) shares only the stop-the-take part.
 
+### Read selection aloud, Phonon 31m (2026-12-02, M1, measured; macOS only)
+src/tts.rs: select text, press the read-aloud shortcut (config `speak_shortcut`; a second global-hotkey registration
+in tray.rs). The selection comes from Accessibility (below), else a simulated Cmd+C (clipboard text restored). Phonon
+31m via the `ptts` crate 0.7.1 (crates.io, macOS-only dependency, +36 crates; CPU, q8 GGUF, stock threads), voice
+Harper (won the user's blind test in the sibling llm-speed project, which has all Phonon measurements and speed-ups).
+Voice models are a list like the dictation models (`tts::VOICES`, config `speak_model`, tray "Read aloud model",
+labelled with where they run): downloaded only from that menu (65 MB into models/phonon-31m-en/, pinned revisions,
+SHA-256), loaded on a press, freed after 60 s idle. A press during a read: same text selected or none = stop, other
+text = read that. First version (2026-12-02, Cmd+C only): 152 chars -> 8.5 s audio, warm 360-400 ms to first audio,
+all audio made in 0.95 s; app RSS ~390 MB with it loaded (ASR unloaded). Not done: Linux/Windows (portal shortcut,
+primary selection / UI Automation), a voice choice, the llm-speed speed-ups (2-4 threads, q8 flow head). Cargo.lock
+changed: on Linux the kernel cache key changes (one re-sweep).
+- Models download only when asked, both kinds (2026-12-04): "Download …" in the model's submenu (or `dictation
+  download`); a shortcut or tray click without a model says where; a partial download resumes from that item, not
+  at start.
+- Shortcuts (2026-12-04): dictation and read aloud each set with a key picker (tray "… shortcut" -> "Press a new
+  key…": a small tao window, the next key with the modifiers held; both shortcuts unregistered meanwhile; a plain
+  key is allowed; Esc alone cancels). Taking the other shortcut's key moves it there (Config::free_moved_key, menu and
+  `dictation set`). macOS doesn't refuse a key another app registered (RegisterEventHotKey returned 0 for a key held
+  by another process, -9878 only for a duplicate in the same process), so clashes with other apps go unnoticed;
+  macOS's own shortcuts could be read from its settings (not done). Modifier-only shortcuts would need an event tap.
+- Read-aloud key with C (Ctrl+Option+C, 2026-12-04): half the Cmd+C fallbacks copied nothing; the copy now also
+  waits for C to be up (the shortcut's C still down spoiled the simulated one).
+- Delay after the copy (2026-12-04): was model load ~150 ms + voice priming ~180 ms (ptts primes a voice on its first
+  request) + opening the sound output 30-90 ms, all after the copy. Now load + priming (`session_default` at load) and
+  the sound output run while the copy waits for the shortcut's keys to be let go; after the copy only the first chunk
+  is left (25-70 ms). TextEdit via System Events, model unloaded: keys held 350 ms -> 500-550 ms to first audio
+  (copy ~480; before ~900 by adding up the parts, not measured), quick press 541 -> 271 ms. Tried and dropped:
+  Cmd+C without waiting for the keys to be let go (flags set to Command only, also from a private-state event
+  source): with Ctrl+Option held it never copied.
+- Selection via Accessibility (2026-12-04): kAXSelectedTextAttribute of the focused element (system-wide element,
+  messaging timeout 0.25 s), Cmd+C only as fallback. Works while the shortcut is held, clipboard untouched. TextEdit
+  0-2 ms (~40-55 ms on the first press after a start), a Safari page 16 ms. Two presses in early runs (TextEdit,
+  second press after an app start) got nothing from Accessibility and fell back; not reproduced in 10 presses after,
+  cause unknown.
+- Sound output kept open while the model is loaded (reopened if the default output device changes): opening it took
+  280-320 ms per read on Bluetooth headphones. Warm read now 42-48 ms from press to first audio queued. Not in the
+  number: the output's own latency, which CoreAudio reports as 245 ms for Bluetooth headphones (233 device + 12
+  buffer; ~10-20 ms on built-in speakers).
+- Start of Phonon's output (2026-12-04, 3 reads, 2 texts): a blip in the first ~1 ms (one dip to -0.010, about -40 dB,
+  nearly the same samples whatever the text: the decoder starting), near silence (<= 0.001) to ~120 ms, soft onset,
+  full voice from ~200 ms. An earlier "no leading silence" (first sample > 0.01 at 1 ms) had caught the blip. The
+  blip may be the crack heard at the start (not confirmed by ear). The output pulls the first sample 6-9 ms after
+  it is queued (no delay in rodio). Firefox: Accessibility answers but gives no selected text for page content, so
+  Firefox reads fall back to Cmd+C (~200-500 ms); some editors expose no text to Accessibility at all (only the
+  window), same fallback.
+- First word cut after a pause (2026-12-04): the first read after the voice model unloaded (60 s; the sound output
+  closes with it) lost its start on Bluetooth headphones. Not the app: after ~75 s of silence macOS's afplay lost
+  the start of the same clip too (judged by ear, clip trimmed to start on the voice; an untrimmed one, ~190 ms of
+  lead-in, seemed fine). Built-in speakers, measured with the built-in mic (a train of 10 ms beeps every 50 ms): idle
+  -> the first beep missing (< 50 ms lost), running -> all 20. So the large loss (~0.2-0.5 s by ear) is the
+  Bluetooth link waking up. Left as is (user's decision); a lead-in of silence would have to be limited to an idle
+  Bluetooth output and sized by a listening test. Note: a system-audio recording keeps the output awake, so it
+  can't show this.
+- Voice: Harper only because Phonon's female voice won the llm-speed blind test (a test of models, one female + one
+  male voice each), not picked among Phonon's voices; the user wasn't asked. Idea: a `speak_voice` setting.
+- Open: in the user's own presses (held longer: copy 300-430 ms vs ~90 synthetic) some reads logged "tts: stopped"
+  right after generating, without a second press seen; maybe macOS repeating the held shortcut. A fix (drop presses
+  queued during the copy) was tried and taken back out at the user's request; not verified either way. Silent reads
+  another day were the Mac's sound output (system audio recorded during a read transcribed back to the selected
+  text).
+
 ## Fine-tuning on own takes (started 2026-11-28, English first)
 
 Decisions (user, 2026-11-28):

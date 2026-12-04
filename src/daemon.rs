@@ -49,6 +49,14 @@ pub enum Ev {
     Download,
     Downloaded(Result<(), String>),
     ConfigureShortcut,
+    /// macOS/Windows: pick a shortcut by pressing it (true = read aloud, false = dictation).
+    PickKey(bool),
+    /// The key picked for it.
+    KeyPicked(bool, String),
+    /// macOS: download the chosen voice model (read aloud).
+    VoiceDownload,
+    /// Its download ended.
+    VoiceDownloaded(Result<(), String>),
     Quit,
     /// Tray "Open at login" ticked (true) or unticked.
     SetLogin(bool),
@@ -79,6 +87,10 @@ pub enum Ev {
     SweepProgress(f64),
     /// The sweep finished; the model stays loaded. Ok = load/sweep info.
     Swept(Result<String, String>),
+    /// The speak shortcut was pressed (read the selection aloud, or stop).
+    Speak,
+    /// Something the text-to-speech thread wants to tell (title, body).
+    SpeakNotice(String, String),
     /// A command from the control socket (`dictation start` etc.): the reply (one JSON line) goes back on the sender.
     Command(Command, tokio::sync::oneshot::Sender<String>),
 }
@@ -326,6 +338,8 @@ struct Tray {
     mics: Vec<(String, String)>,
     /// (percent, checking the SHA-256) while downloading the model.
     download: Option<(u32, bool)>,
+    /// macOS: the voice model's download, % done.
+    voice_download: Option<u32>,
     /// The GPU in use (asr::gpu) and every one there is (name, kind).
     gpu: String,
     gpus: Vec<(String, &'static str)>,
@@ -361,7 +375,7 @@ impl Tray {
             None => {}
         }
         match self.state {
-            State::NoModel => "No model yet — click to download".into(),
+            State::NoModel => "No model yet — download it under Dictation model".into(),
             State::Idle | State::Transcribing if let Some((name, pct)) = &self.reading => format!("Reading {name}… {pct}%"),
             State::Idle => format!("Ready{key}"),
             State::Starting => "Starting the microphone…".into(),
@@ -392,9 +406,6 @@ impl Tray {
     }
 }
 
-/// macOS/Windows: the shortcut choices in the menu (any other: `shortcut` in config.toml).
-const SHORTCUTS: [&str; 4] = ["Ctrl+Alt+Space", "Ctrl+Shift+Space", "Ctrl+Alt+D", "F9"];
-
 impl Tray {
     /// Linux: the desktop's shortcut settings (portal). macOS/Windows: pick from a list (no system place for it).
     fn shortcut_item(&self) -> tray::Item {
@@ -405,30 +416,60 @@ impl Tray {
                 click: self.send(|| Ev::ConfigureShortcut),
             };
         }
-        let mut keys: Vec<String> = SHORTCUTS.iter().map(|k| k.to_string()).collect();
-        keys.push(String::new());
-        if !keys.contains(&self.cfg.shortcut) {
-            keys.insert(0, self.cfg.shortcut.clone()); // one typed into config.toml
-        }
-        let selected = keys.iter().position(|k| *k == self.cfg.shortcut).unwrap_or(0);
-        let options = keys
+        let c = &self.cfg;
+        self.key_menu("Dictation shortcut", false, &c.shortcut, &self.shortcut, |c, k| c.shortcut = k)
+    }
+
+    /// macOS: "Read aloud model" (src/tts.rs): the voice model, downloaded from here.
+    #[cfg(target_os = "macos")]
+    fn read_aloud_model_item(&self) -> tray::Item {
+        use tray::Item::*;
+        let chosen = crate::tts::by_id(&self.cfg.speak_model);
+        let options = crate::tts::VOICES
             .into_iter()
-            .map(|k| {
-                let label = if k.is_empty() { "None".to_string() } else { k.clone() };
-                (label, self.setting(move |c| c.shortcut = k.clone()))
+            .map(|v| {
+                let state = if v.installed() { String::new() } else { format!(" ({} MB, not downloaded)", v.size_mb()) };
+                (format!("{} — {}{state}", v.name, v.runs_on), self.setting(move |c| c.speak_model = v.id.to_string()))
             })
             .collect();
+        let selected = crate::tts::VOICES.iter().position(|v| v.id == chosen.id).unwrap_or(0);
+        let mut items = vec![Radio { options, selected }];
+        if let Some(pct) = self.voice_download {
+            items.extend([Separator, Label(format!("Downloading {}… {pct}%", chosen.name))]);
+        } else if !chosen.installed() {
+            items.extend([
+                Separator,
+                Action {
+                    label: format!("Download {} ({} MB)", chosen.name, chosen.size_mb()),
+                    enabled: true,
+                    click: self.send(|| Ev::VoiceDownload),
+                },
+            ]);
+        }
+        Sub { label: "Read aloud model".into(), items }
+    }
+
+    /// macOS: "Read aloud shortcut".
+    #[cfg(target_os = "macos")]
+    fn read_aloud_shortcut_item(&self) -> tray::Item {
+        let c = &self.cfg;
+        self.key_menu("Read aloud shortcut", true, &c.speak_shortcut, &c.speak_shortcut, |c, k| c.speak_shortcut = k)
+    }
+
+    /// A shortcut submenu: "Press a new key…" (the key picker) and "Turn off". `speak`: the read-aloud one. `shown`:
+    /// the key in effect, for the title.
+    fn key_menu(&self, title: &str, speak: bool, current: &str, shown: &str, set: fn(&mut Config, String)) -> tray::Item {
         tray::Item::Sub {
-            label: format!("Shortcut ({})", if self.shortcut.is_empty() { "none" } else { &self.shortcut }),
+            label: format!("{title} ({})", if shown.is_empty() { "none" } else { shown }),
             items: vec![
-                tray::Item::Radio { options, selected },
-                tray::Item::Label("Other keys: \"shortcut\" in config.toml".into()),
+                tray::Item::Action { label: "Press a new key…".into(), enabled: true, click: self.send(move || Ev::PickKey(speak)) },
+                tray::Item::Action { label: "Turn off".into(), enabled: !current.is_empty(), click: self.setting(move |c| set(c, String::new())) },
             ],
         }
     }
 }
 
-/// "Keep model loaded" choices.
+/// "Keep dictation model loaded" choices.
 const KEEP: [(KeepLoaded, &str); 4] = [
     (KeepLoaded::AfterTake, "Unload right after each take"),
     (KeepLoaded::OneMinute, "1 minute after the last take"),
@@ -497,11 +538,7 @@ impl tray::Model for Tray {
         (format!("Dictation: {}", self.status_text()), self.mem_text())
     }
     fn activate(&self) {
-        if self.state == State::NoModel && self.download.is_none() {
-            let _ = self.tx.send(Ev::Download);
-        } else {
-            let _ = self.tx.send(Ev::Toggle);
-        }
+        let _ = self.tx.send(Ev::Toggle); // without a model: says where to download it
     }
     fn menu_opening(&mut self) {
         self.mics = audio::input_devices(); // pick up newly plugged microphones
@@ -517,6 +554,17 @@ impl tray::Model for Tray {
     }
     fn hotkey_released(&self) {
         let _ = self.tx.send(Ev::ShortcutUp(Instant::now()));
+    }
+    fn speak_hotkey(&self) -> String {
+        if cfg!(target_os = "macos") { self.cfg.speak_shortcut.clone() } else { String::new() }
+    }
+    fn speak_pressed(&self) {
+        let _ = self.tx.send(Ev::Speak);
+    }
+    fn speak_hotkey_result(&self, key: &str, result: Result<(), String>) {
+        if let Err(e) = result {
+            let _ = self.tx.send(Ev::ShortcutFailed(format!("Read aloud shortcut {key}: {e}")));
+        }
     }
     fn hotkey_result(&self, key: &str, result: Result<(), String>) {
         match result {
@@ -638,16 +686,32 @@ impl tray::Model for Tray {
             },
             Separator,
             Sub {
-                label: "Model".into(),
-                items: vec![
-                    Radio { options: model_options, selected: model_selected },
-                    Separator,
-                    Label("Redux: less memory, less accurate".into()),
-                    Label("Switching restarts the app (a new model downloads first)".into()),
-                ],
+                label: "Dictation model".into(),
+                items: {
+                    let mut items = vec![Radio { options: model_options, selected: model_selected }];
+                    if self.download.is_some() {
+                        items.extend([Separator, Label(self.status_text())]); // "Downloading … n%" / "Checking and converting …"
+                    } else if self.state == State::NoModel {
+                        let m = models::current();
+                        items.extend([
+                            Separator,
+                            Action { label: format!("Download {} ({} MB)", m.name, m.size_mb()), enabled: true, click: self.send(|| Ev::Download) },
+                        ]);
+                    }
+                    items.extend([
+                        Separator,
+                        Label("Redux: less memory, less accurate".into()),
+                        Label("Switching restarts the app; a new model is downloaded from here".into()),
+                    ]);
+                    items
+                },
             },
+        ]);
+        #[cfg(target_os = "macos")]
+        items.push(self.read_aloud_model_item());
+        items.extend([
             Sub {
-                label: "Keep model loaded".into(),
+                label: "Keep dictation model loaded".into(),
                 items: vec![
                     Radio {
                         options: KEEP.iter().map(|&(k, l)| (l.to_string(), self.setting(move |c| c.keep_loaded = k))).collect(),
@@ -725,6 +789,10 @@ impl tray::Model for Tray {
                 }),
             },
             self.shortcut_item(),
+        ]);
+        #[cfg(target_os = "macos")]
+        items.push(self.read_aloud_shortcut_item());
+        items.extend([
             Separator,
             Label(concat!("Dictation ", env!("CARGO_PKG_VERSION")).into()),
             Action { label: "Quit".into(), enabled: true, click: self.send(|| Ev::Quit) },
@@ -1120,6 +1188,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         cfg: cfg.clone(),
         mics: audio::input_devices(),
         download: None,
+        voice_download: None,
         gpu: asr::gpu().to_string(),
         gpus: asr::gpus().into_iter().map(|g| (g.name, g.kind)).collect(),
         sweep: 0,
@@ -1159,6 +1228,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         cmd.env(RESTARTED, "1").spawn()?;
     }
     Ok(())
+}
+
+/// Where to get the missing dictation model (downloads start only from there, or `dictation download`).
+fn need_model() -> String {
+    let m = models::current();
+    format!("Download {} ({} MB) in the tray menu: Dictation model.", m.name, m.size_mb())
 }
 
 fn start_download(tx: &mpsc::UnboundedSender<Ev>, tray: &tray::Handle<Tray>) {
@@ -1325,6 +1400,13 @@ async fn main_loop(
     let mut sweep_tried = false; // once per run: a failed sweep is not retried (takes still work, first ones slower)
     let mut restart = false; // another GPU chosen: restart once no take is running
     let cpu = cfg.cpu; // fixed for this run: switching restarts the app
+    #[cfg(target_os = "macos")]
+    let speak = {
+        let tx = tx.clone();
+        crate::tts::spawn(move |title, body| {
+            let _ = tx.send(Ev::SpeakNotice(title.into(), body.into()));
+        })
+    };
     let mut last_text = String::new(); // the last take's text (`dictation status`, `dictation stop`)
     let mut last_error = String::new(); // why the last take failed ("" = it didn't)
     // A command waiting for its reply (sent after the command's event is handled): the reply channel, the notice
@@ -1337,13 +1419,8 @@ async fn main_loop(
         let _ = jobs.send(Job::Load { weights: m.weights(), kernels: m.kernel_cache(), cpu, ane: ane.then(|| m.ane_dir()) });
         *mem = Mem::Loading;
     };
-    if state == State::NoModel && models::current().download_started() {
-        // A download to finish, or a GGUF from an older version of the app to check and convert.
-        downloading = true;
-        start_download(&tx, &tray);
-        tray.update(|t: &mut Tray| t.download = Some((0, false))).await;
-    } else if state == State::NoModel {
-        notice.show("Dictation needs a model", &format!("Click the tray icon to download {} ({} MB).", models::current().name, models::current().size_mb()), "dialog-information").await;
+    if state == State::NoModel {
+        notice.show("Dictation needs a model", &need_model(), "dialog-information").await;
     }
     let _ = tx.send(Ev::Tick); // first pass of the checks below: optimizing for the GPU, "Always" loading
 
@@ -1540,11 +1617,7 @@ async fn main_loop(
                         .show("Still speeding up dictation for your GPU", "One-time tuning. Dictation is available when it's done; progress is in the tray menu.", "dialog-information")
                         .await
                 }
-                (State::NoModel, None) if !downloading => {
-                    downloading = true;
-                    start_download(&tx, &tray);
-                    tray.update(|t: &mut Tray| t.download = Some((0, false))).await;
-                }
+                (State::NoModel, None) if !downloading => notice.show("Dictation needs a model", &need_model(), "dialog-information").await,
                 _ => {}
             },
             Ev::MicLive(n) => {
@@ -1736,6 +1809,11 @@ async fn main_loop(
                 }
             }
             Ev::Tick => {}
+            Ev::Speak => {
+                #[cfg(target_os = "macos")]
+                let _ = speak.send(crate::tts::by_id(&cfg.speak_model));
+            }
+            Ev::SpeakNotice(title, body) => notice.show(&title, &body, "dialog-information").await,
             Ev::UnloadNow => {
                 if rec.is_none() && busy == 0 && mem == Mem::Loaded {
                     let _ = jobs.send(Job::Unload);
@@ -1758,7 +1836,11 @@ async fn main_loop(
                     Err(e) => notice.show("Download failed", &e, "dialog-error").await,
                 }
             }
-            Ev::Set(new) => {
+            Ev::Set(mut new) => {
+                if let Some(note) = new.free_moved_key(&cfg) {
+                    println!("shortcuts: {note}");
+                    notice.show("Shortcut moved", &note, "dialog-information").await;
+                }
                 if let Err(e) = new.save() {
                     eprintln!("save config: {e}");
                 }
@@ -1773,6 +1855,57 @@ async fn main_loop(
             }
             Ev::ConfigureShortcut => {
                 let _ = configure_tx.send(());
+            }
+            Ev::PickKey(speak) => {
+                let tx = tx.clone();
+                let title = if speak { "Press the new read-aloud shortcut" } else { "Press the new dictation shortcut" };
+                tray.pick_key(title.into(), move |key| {
+                    if let Some(key) = key {
+                        let _ = tx.send(Ev::KeyPicked(speak, key));
+                    }
+                });
+            }
+            Ev::VoiceDownload => {
+                #[cfg(target_os = "macos")]
+                if tray.update(|t: &mut Tray| t.voice_download.replace(0)).await.flatten().is_none() {
+                    let voice = crate::tts::by_id(&cfg.speak_model);
+                    let p = Arc::new(models::Progress::default());
+                    {
+                        let (p, tx) = (p.clone(), tx.clone());
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Ev::VoiceDownloaded(voice.download(&p)));
+                        });
+                    }
+                    let tray = tray.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            let (done, total) = (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
+                            let pct = if total > 0 { (done * 100 / total) as u32 } else { 0 };
+                            let alive = tray.update(move |t: &mut Tray| t.voice_download.as_mut().map(|d| *d = pct).is_some());
+                            if !alive.await.unwrap_or(false) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    });
+                }
+            }
+            Ev::VoiceDownloaded(r) => {
+                tray.update(|t: &mut Tray| t.voice_download = None).await;
+                match r {
+                    Ok(()) => notice.show("Voice model downloaded", "Select text and press the read-aloud shortcut.", "dialog-ok").await,
+                    Err(e) => notice.show("Voice model download failed", &e, "dialog-error").await,
+                }
+            }
+            Ev::KeyPicked(speak, key) => {
+                println!("picked {} shortcut: {key}", if speak { "read-aloud" } else { "dictation" });
+                let mut new = cfg.clone();
+                if speak {
+                    new.speak_shortcut = key;
+                } else {
+                    new.shortcut = key;
+                }
+                let _ = tx.send(Ev::Set(new));
             }
             Ev::ShortcutFailed(e) => notice.show("Shortcut not set", &format!("{e}. Pick another in the tray menu."), "dialog-error").await,
             Ev::Quit => break,
