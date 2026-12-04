@@ -1823,6 +1823,20 @@ changed: on Linux the kernel cache key changes (one re-sweep).
   nothing is saved, a tray batch stops too. Voicing progress is now estimated within a line from the audio made
   (0.051 s of audio per character on Phonon 31m) instead of jumping per line. Tested by command (voicing and a
   170 s transcription stopped, the next job worked); the tray item not tested.
+- Stop and keep the part done (2026-12-04): tray item under Stop, `dictation stop --keep`: voicing returns the audio
+  made so far, transcribing the text of the segments done (the rest skipped; nothing if stopped while still scanning
+  for pauses), a tray batch saves the files done plus that part. Tested by command: 46 s of audio kept from a
+  voicing, 291 words from a 370 s transcription. Bug found on the way: the transcribe stop flag stayed set after a
+  stopped file until the next file, so the takes after it failed ("model load failed: stopped"); now cleared as soon
+  as no file is being transcribed.
+- Tray line under the status while a file job runs: its size (MB while the file is read, audio length while
+  transcribed, words while voiced), time elapsed and time left at the pace of the last 30 s of the phase.
+- One file job at a time, also of the same kind (2026-12-04): a second voicing or transcription used to be let in
+  (for tray batches) and queued; the tray line then flipped between the two and Stop hit both. Now refused like any
+  other; a batch sends the next file after the last one is done (Ev::FileDone now goes before the reply).
+- The command line is the tray's twin (2026-12-04, user's decision): every command goes through the running app
+  under the same limits. Removed: transcribing and voicing in the command's own process when the app isn't running,
+  and get/set on config.toml without the app; they now say the app isn't running.
 - Read-aloud key with C (Ctrl+Option+C, 2026-12-04): half the Cmd+C fallbacks copied nothing; the copy now also
   waits for C to be up (the shortcut's C still down spoiled the simulated one).
 - Delay after the copy (2026-12-04): was model load ~150 ms + voice priming ~180 ms (ptts primes a voice on its first

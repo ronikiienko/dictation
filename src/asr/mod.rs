@@ -30,12 +30,18 @@ use std::path::Path;
 pub use pipeline::{Timing, Word};
 
 /// Stop the file being transcribed (`run_progress` / `run_words_progress`): set, the rest of the audio is skipped and
-/// they return Err(STOPPED). The app sets it only while a file runs and clears it before the next one.
+/// they return Err(STOPPED), or with KEEP set the part done (Err(STOPPED) if that's nothing). The app sets them only
+/// while a file runs and clears them before the next one.
 pub static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub const STOPPED: &str = "stopped";
 
 fn stopped() -> bool {
     STOP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn keep() -> bool {
+    KEEP.load(std::sync::atomic::Ordering::Relaxed)
 }
 pub use gguf::{Gguf, Value};
 pub use ane_build::{MODEL as ANE_MODEL, build as build_ane};
@@ -257,7 +263,7 @@ impl Asr {
         }
         let m = self.model.as_ref().ok_or("model not loaded")?;
         let r = guard(|| Ok(m.transcribe_words(pcm, &mut progress)))?;
-        if stopped() { Err(STOPPED.into()) } else { Ok(r) }
+        if stopped() && (!keep() || r.0.is_empty()) { Err(STOPPED.into()) } else { Ok(r) }
     }
 
     /// Neural Engine: one encode of silence to keep it from winding down during a take (pipeline::Model::keep_awake).
@@ -277,7 +283,7 @@ impl Asr {
         }
         let m = self.model.as_ref().ok_or("model not loaded")?;
         let r = guard(|| Ok(m.transcribe(pcm, &mut progress)))?;
-        if stopped() { Err(STOPPED.into()) } else { Ok(r) }
+        if stopped() && (!keep() || r.0.trim().is_empty()) { Err(STOPPED.into()) } else { Ok(r) }
     }
 }
 

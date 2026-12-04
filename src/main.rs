@@ -4,17 +4,20 @@
 //!   dictation --version  the app's version
 //!   dictation toggle     start / stop a take in the running app (for a custom shortcut or scripts)
 //!   dictation status|start|stop|unload|download|get|set   control the running app (JSON replies, for scripts and
-//!                        AI agents; get/set work on config.toml when the app isn't running), see HELP
+//!                        AI agents), see HELP
 //!   dictation transcribe [--srt] <file>...   text (or subtitles, .srt format) of audio/video files on stdout (by
-//!                        the running app if there is one, else loads the model itself)
+//!                        the running app)
+//! Every command is the tray menu's twin: done by the running app, under the same limits.
 //!   dictation voice [--opus] <file>...   macOS: text files read aloud into .wav (.opus) files next to them
 //!   dictation sweep      compile (and tune, if enabled) GPU kernels for every take length ahead of time. The tray
 //!                        app does this by itself (once per GPU, again only after Cargo.lock or rustc change).
 //!                        Not on macOS (no GPU path).
 // Windows: a tray app, not a console program (no black console window next to it; closing that would kill the app).
 #![cfg_attr(windows, windows_subsystem = "windows")]
-use dictation::{RATE, asr, config::Config, daemon, media, models};
-use std::path::{Path, PathBuf};
+#[cfg(gpu)]
+use dictation::models;
+use dictation::{asr, config::Config, daemon};
+use std::path::Path;
 
 /// `full`: the old exhaustive sweep (every 80 ms to 30 s, full takes to 120 s), to check the short one misses nothing.
 #[cfg(gpu)]
@@ -36,7 +39,7 @@ fn sweep(full: bool) -> Result<(), String> {
 }
 
 /// Each file's text on stdout (a `# name` line before each if there are several); progress and errors on stderr.
-/// The running app does the work if it's there (its model, maybe loaded already; no second copy in memory).
+/// The running app does the work (like the tray's "Transcribe a file"), one file at a time.
 fn transcribe(files: &[&str], srt: bool) -> Result<(), String> {
     let mut paths = Vec::new();
     for f in files {
@@ -46,7 +49,6 @@ fn transcribe(files: &[&str], srt: bool) -> Result<(), String> {
         }
         paths.push(p);
     }
-    let mut local: Option<asr::Asr> = None;
     let mut failed = false;
     for (p, f) in paths.iter().zip(files) {
         if files.len() > 1 {
@@ -58,7 +60,7 @@ fn transcribe(files: &[&str], srt: bool) -> Result<(), String> {
                 Some(t) => Ok(t.to_string()),
                 None => Err(v["error"].as_str().unwrap_or(&line).to_string()),
             }),
-            Err(_) => run_here(p, srt, &mut local),
+            Err(_) => return Err(NOT_RUNNING.into()),
         };
         match r {
             Ok(t) if srt => print!("{t}"),
@@ -76,40 +78,8 @@ fn transcribe(files: &[&str], srt: bool) -> Result<(), String> {
     }
 }
 
-/// The app isn't running: decode and transcribe in this process (model loaded on the first file).
-fn run_here(p: &PathBuf, srt: bool, local: &mut Option<asr::Asr>) -> Result<String, String> {
-    let x = media::read(p)?;
-    let a = match local {
-        Some(a) => a,
-        None => {
-            let m = models::current();
-            if !m.installed() {
-                return Err("model not installed: start the app (`dictation`) and download it first".into());
-            }
-            let cfg = Config::load();
-            if m.ane {
-                local.insert(asr::Asr::load_ane(&m.weights(), &m.ane_dir(), |_| {})?)
-            } else if cfg.cpu {
-                local.insert(asr::Asr::load_cpu(&m.weights())?)
-            } else {
-                #[cfg(gpu)]
-                {
-                    asr::set_kernel_cache(&m.kernel_cache());
-                    local.insert(asr::Asr::load(&m.weights())?)
-                }
-                #[cfg(not(gpu))]
-                return Err("no GPU path in this build: choose the Neural Engine or the CPU in the tray menu".into());
-            }
-        }
-    };
-    let t = std::time::Instant::now();
-    let text = if srt { dictation::subtitles::srt(&a.run_words(&x)?.0) } else { a.run(&x)?.0 };
-    eprintln!("{:.1} s of audio in {:.1} s", x.len() as f64 / RATE as f64, t.elapsed().as_secs_f64());
-    Ok(text)
-}
-
 /// Voice text files with the read-aloud model: each one's audio written next to it (WAV, or Opus), its path printed.
-/// The running app does the work if it's there, else this process loads the voice model (macOS only).
+/// The running app does the work (like the tray's "Voice a file"), one file at a time.
 fn voice(files: &[&str], opus: bool) -> Result<(), String> {
     let mut failed = false;
     for f in files {
@@ -123,10 +93,7 @@ fn voice(files: &[&str], opus: bool) -> Result<(), String> {
                         None => Err(format!("{f}: {}", v["error"].as_str().unwrap_or(&line))),
                     }
                 }
-                #[cfg(target_os = "macos")]
-                Err(_) => voice_here(&p, opus).map_err(|e| format!("{f}: {e}")),
-                #[cfg(not(target_os = "macos"))]
-                Err(_) => Err("voicing files is macOS only for now".to_string()),
+                Err(_) => Err(NOT_RUNNING.to_string()),
             }
         });
         match r {
@@ -142,19 +109,6 @@ fn voice(files: &[&str], opus: bool) -> Result<(), String> {
         (true, 1) => Err(String::new()), // its error is printed already
         (true, _) => Err("some files were not voiced".into()),
     }
-}
-
-/// The app isn't running: voice in this process (the model loads for each file; files are usually few).
-#[cfg(target_os = "macos")]
-fn voice_here(p: &Path, opus: bool) -> Result<String, String> {
-    let text = String::from_utf8_lossy(&std::fs::read(p).map_err(|e| e.to_string())?).into_owned();
-    let voice = dictation::tts::by_id(&Config::load().speak_model);
-    let t = std::time::Instant::now();
-    let (pcm, rate) = dictation::tts::voice_here(voice, &text, &std::sync::atomic::AtomicU32::new(0))?;
-    eprintln!("{:.1} s of audio in {:.1} s", pcm.len() as f64 / rate as f64, t.elapsed().as_secs_f64());
-    let out = dictation::daemon::free_name(&p.with_extension(if opus { "opus" } else { "wav" }));
-    if opus { media::write_opus(&out, &pcm, rate) } else { media::write_wav(&out, &pcm, rate) }?;
-    Ok(out.display().to_string())
 }
 
 const NOT_RUNNING: &str = "Dictation is not running (start it with `dictation`).";
@@ -243,11 +197,7 @@ fn unload() -> Result<(), String> {
 /// `dictation get [key]`: every setting and its choices, or one setting's value. From the running app, else from
 /// config.toml.
 fn get(key: Option<&str>) -> Result<(), String> {
-    let v = match ask("get", std::time::Duration::from_secs(15)) {
-        Ok(v) => v,
-        Err(e) if e == NOT_RUNNING => dictation::control::get(&Config::load()),
-        Err(e) => return Err(e),
-    };
+    let v = ask("get", std::time::Duration::from_secs(15))?;
     match key {
         None => print_json(&v),
         Some(k) => match v["settings"].get(k) {
@@ -259,8 +209,7 @@ fn get(key: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// `dictation set <key> <value>`: applied by the running app at once (a model or processor change restarts it),
-/// else saved to config.toml for its next start.
+/// `dictation set <key> <value>`: applied by the running app at once (a model or processor change restarts it).
 fn set(key: &str, value: &str) -> Result<(), String> {
     if key.contains(char::is_whitespace) || value.contains('\n') {
         return Err("set: the key has no spaces, the value no line breaks".into());
@@ -274,16 +223,6 @@ fn set(key: &str, value: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        Err(e) if e == NOT_RUNNING => {
-            let old = Config::load();
-            let mut new = dictation::control::set(&old, key, value)?;
-            if let Some(note) = new.free_moved_key(&old) {
-                eprintln!("{note}");
-            }
-            new.save().map_err(|e| format!("config.toml: {e}"))?;
-            print_json(&serde_json::json!({"saved": true, "running": false}));
-            Ok(())
-        }
         Err(e) => Err(e),
     }
 }
@@ -295,12 +234,12 @@ usage:
   dictation                      run the tray app (record with the shortcut, the text is pasted where you type)
   dictation transcribe <file>... print the text of audio/video files ('# <file>' before each if there
                                  are several). Audio: wav, mp3, flac, ogg, opus, m4a/aac, aiff, caf; video:
-                                 mp4, mov, mkv, webm (the sound track). Uses the running app if there is one, else
-                                 loads the model itself. Progress and errors go to stderr, the text to stdout.
+                                 mp4, mov, mkv, webm (the sound track). Progress and errors go to stderr, the text
+                                 to stdout.
   dictation transcribe --srt <file>...   the same as subtitles (.srt) with timings
   dictation voice <file>...      macOS: read text files aloud into audio files with the read-aloud voice model,
                                  each one's .wav written next to it (\" (2)\" added if the name is taken), its path
-                                 printed. Uses the running app if there is one, else loads the voice model itself
+                                 printed
   dictation voice --opus <file>...   the same as Opus (.opus; ~8x smaller, QuickTime can't play it)
   dictation toggle               start / stop a take in the running app (for a custom shortcut)
 
@@ -312,12 +251,13 @@ controlling the running app (replies are JSON on stdout; errors on stderr with e
   dictation stop                 stop the take, wait for its text and print it (the app also pastes or copies
                                  it, as set in `output`)
   dictation stop --no-wait       stop the take, print the status at once (the text: `status`, last_text)
+  dictation stop --keep          stop transcribing or voicing a file and save the part done (`stop` alone: nothing)
   dictation unload               free the model's memory now (it loads again with the next take, ~1 s)
   dictation download             download the model if it isn't there yet (progress: `status`)
   dictation get [<key>]          every setting with its possible values, or one setting's value
   dictation set <key> <value>    change a setting, e.g. `set output clipboard`, `set sounds false`,
                                  `set microphone \"\"` (system default). Applied at once; a model or processor
-                                 change restarts the app. Without the app running: saved for its next start
+                                 change restarts the app
   dictation sweep                compile GPU kernels ahead of time (the app does this by itself; not on macOS)
   dictation --version            the app's version
   dictation --help               this text
@@ -346,7 +286,7 @@ fn main() {
     if !args.is_empty() {
         attach_console();
     }
-    if args.is_empty() || args.first().is_some_and(|a| a == "sweep" || a == "transcribe") {
+    if args.is_empty() || args.first().is_some_and(|a| a == "sweep") {
         asr::choose_gpu(&Config::load().gpu); // first: sets the environment while single-threaded
     }
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -367,6 +307,9 @@ fn main() {
         ["start"] => start().map_err(Into::into),
         ["stop"] => stop(true).map_err(Into::into),
         ["stop", "--no-wait"] => stop(false).map_err(Into::into),
+        ["stop", "--keep"] => ask("stop-keep", std::time::Duration::from_secs(15))
+            .and_then(|v| if v["stopped"] == true { Ok(print_json(&v)) } else { Err("nothing running".into()) })
+            .map_err(Into::into),
         ["unload"] => unload().map_err(Into::into),
         ["download"] => ask("download", std::time::Duration::from_secs(15)).map(|v| print_json(&v)).map_err(Into::into),
         ["get"] => get(None).map_err(Into::into),

@@ -76,7 +76,7 @@ pub enum Ev {
     /// The take or file being transcribed: share done, 0..1 (audio over 30 s only).
     Progress(f64),
     /// A file being read (decoded) before it's transcribed: (its name, share done 0..1); None = reading ended.
-    Reading(Option<(String, f64)>),
+    Reading(Option<(String, f64, u64)>),
     /// A file's text was sent back.
     FileDone,
     /// Tray "Transcribe a file": pick files, each one's text (or subtitles if true) saved next to it.
@@ -100,8 +100,9 @@ pub enum Ev {
     /// A text voiced (or failed): one less voicing running.
     VoiceDone,
     /// Tray "Stop transcribing" / "Stop voicing", or `dictation stop` without a take: stop the file job (a tray batch
-    /// stops entirely: no further files, nothing saved).
-    StopFile,
+    /// stops entirely: no further files). `keep`: save what's done (the files done and the running one's part, tray
+    /// "Stop and keep the part done", `dictation stop --keep`), else nothing.
+    StopFile(bool),
     /// Something the text-to-speech thread wants to tell (title, body).
     SpeakNotice(String, String),
     /// A command from the control socket (`dictation start` etc.): the reply (one JSON line) goes back on the sender.
@@ -111,7 +112,7 @@ pub enum Ev {
 /// What `dictation start|stop|unload|download|get|set` asks the running app.
 pub enum Command {
     Start,
-    Stop,
+    Stop { keep: bool },
     Unload,
     Download,
     Get,
@@ -161,7 +162,7 @@ enum Job {
     /// A take started (true) or stopped (false): while one is recorded, the Neural Engine is kept awake.
     Recording(bool),
     Transcribe(Vec<f32>),
-    /// A file: the text (`srt`: subtitles) goes straight back to the sender, then Ev::FileDone.
+    /// A file: Ev::FileDone, then the text (`srt`: subtitles) goes straight back to the sender.
     File(Vec<f32>, bool, tokio::sync::oneshot::Sender<Result<String, String>>),
 }
 
@@ -202,10 +203,11 @@ fn progress_sender(ev: &mpsc::UnboundedSender<Ev>) -> impl FnMut(f64) + '_ {
 /// A media file -> 16 kHz audio (media::read) off the async thread, its progress shown in the tray (Ev::Reading).
 async fn read_file(tx: &mpsc::UnboundedSender<Ev>, path: std::path::PathBuf) -> Result<Vec<f32>, String> {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let _ = tx.send(Ev::Reading(Some((name.clone(), 0.0))));
+    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+    let _ = tx.send(Ev::Reading(Some((name.clone(), 0.0, bytes))));
     let t = tx.clone();
     let progress = every_percent(move |done| {
-        let _ = t.send(Ev::Reading(Some((name.clone(), done))));
+        let _ = t.send(Ev::Reading(Some((name.clone(), done, bytes))));
     });
     let r = tokio::task::spawn_blocking(move || crate::media::read_progress(&path, progress)).await;
     let _ = tx.send(Ev::Reading(None));
@@ -333,8 +335,9 @@ fn engine(jobs: std_mpsc::Receiver<Job>, ev: mpsc::UnboundedSender<Ev>) {
                     timing_line("", s);
                     println!("file: {:.1}s audio, {:.0} ms", x.len() as f64 / RATE as f64, t.elapsed().as_secs_f64() * 1000.0);
                 }
-                let _ = reply.send(r.map(|(text, _)| text));
+                // Done first: a tray batch sends its next file on getting the reply, which must find this one done.
                 let _ = ev.send(Ev::FileDone);
+                let _ = reply.send(r.map(|(text, _)| text));
             }
         }
     }
@@ -380,6 +383,13 @@ struct Tray {
     last: String,
     /// When the take being recorded started (shown as its length, live).
     rec_since: Option<Instant>,
+    /// The running file job's size ("12:34 of audio", "3320 words", "4.2 MB file" while it's read).
+    job_size: Option<String>,
+    /// When the running file job started (shown as its time so far, live).
+    job_since: Option<Instant>,
+    /// The job's current phase (reading the file, transcribing, voicing) and its recent progress (when, percent), the
+    /// last ETA_WINDOW of it: time left is estimated from that pace, within the phase (each counts from 0 to 100).
+    phase: std::cell::RefCell<Option<(&'static str, std::collections::VecDeque<(Instant, u32)>)>>,
     tx: mpsc::UnboundedSender<Ev>,
 }
 
@@ -412,6 +422,42 @@ impl Tray {
         }
     }
 
+    /// The line under the status while a file job runs: its time so far and, once it's under way, the time left at the
+    /// pace of the last ETA_WINDOW ("0:31 elapsed, about 0:45 left"). None for a take or nothing running.
+    fn job_time(&self) -> Option<String> {
+        let since = self.job_since?;
+        let (phase, pct) = match (&self.voicing, &self.reading, self.state, self.progress) {
+            (Some((_, pct)), ..) => ("voicing", *pct),
+            (_, Some((_, pct)), ..) => ("reading", *pct),
+            (.., State::Transcribing, Some(pct)) => ("transcribing", pct),
+            _ => ("", 0), // between phases: time so far only
+        };
+        let now = Instant::now();
+        let mut cur = self.phase.borrow_mut();
+        if cur.as_ref().is_none_or(|(p, _)| *p != phase) {
+            *cur = Some((phase, Default::default()));
+        }
+        let seen = &mut cur.as_mut().unwrap().1;
+        if seen.back().is_none_or(|&(_, p)| p != pct) {
+            seen.push_back((now, pct));
+        }
+        // Keep one sample at or past the window's start, so the pace spans the whole window once there is that much.
+        while seen.len() > 2 && now - seen[1].0 >= ETA_WINDOW {
+            seen.pop_front();
+        }
+        let mut out = format!("{} elapsed", mmss(since.elapsed().as_secs()));
+        if let Some(size) = &self.job_size {
+            out = format!("{size} — {out}");
+        }
+        let (t0, p0) = seen[0];
+        let secs = (now - t0).as_secs_f64();
+        if pct < 100 && pct > p0 && secs > 0.0 {
+            let left = secs / (pct - p0) as f64 * (100 - pct) as f64;
+            out += &format!(", about {} left", mmss(left.round() as u64));
+        }
+        Some(out)
+    }
+
     fn mem_text(&self) -> String {
         if self.state == State::Optimizing {
             return if models::current().ane { "macOS compiles the model for it" } else { "Makes dictation faster on this GPU" }.into();
@@ -423,6 +469,18 @@ impl Tray {
         }
     }
 }
+
+/// A file job stopped (main_loop's stop_files): nothing saved, or what's done saved.
+pub const STOP_DROP: u8 = 1;
+pub const STOP_KEEP: u8 = 2;
+
+/// Seconds as m:ss.
+fn mmss(s: u64) -> String {
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// How much of a file job's recent progress the time left is estimated from.
+const ETA_WINDOW: Duration = Duration::from_secs(30);
 
 impl Tray {
     /// Linux: the desktop's shortcut settings (portal). macOS/Windows: pick from a list (no system place for it).
@@ -669,8 +727,10 @@ impl tray::Model for Tray {
         };
 
         let mut items = vec![Label(self.status_text())];
+        items.extend(self.job_time().map(Label));
         if let Some(label) = self.stop_label {
-            items.push(Action { label: label.into(), enabled: true, click: self.send(|| Ev::StopFile) });
+            items.push(Action { label: label.into(), enabled: true, click: self.send(|| Ev::StopFile(false)) });
+            items.push(Action { label: "Stop and keep the part done".into(), enabled: true, click: self.send(|| Ev::StopFile(true)) });
         }
         for &m in &self.missing {
             items.push(Action { label: m.label().into(), enabled: true, click: tray::click(move || m.open_settings()) });
@@ -939,10 +999,11 @@ async fn socket_task(tx: mpsc::UnboundedSender<Ev>, status: tokio::sync::watch::
             let reply = match line.trim() {
                 "toggle" => tx.send(Ev::Toggle).map(|_| "ok".to_string()),
                 "status" => Ok(status.borrow().clone()),
-                l if matches!(l, "start" | "stop" | "unload" | "download" | "get") || l.starts_with("set ") => {
+                l if matches!(l, "start" | "stop" | "stop-keep" | "unload" | "download" | "get") || l.starts_with("set ") => {
                     let cmd = match l {
                         "start" => Command::Start,
-                        "stop" => Command::Stop,
+                        "stop" => Command::Stop { keep: false },
+                        "stop-keep" => Command::Stop { keep: true },
                         "unload" => Command::Unload,
                         "download" => Command::Download,
                         "get" => Command::Get,
@@ -1025,7 +1086,7 @@ async fn dialog<T: Send + 'static>(show: impl FnOnce() -> Option<T> + Send + 'st
     tokio::task::spawn_blocking(show).await.ok().flatten()
 }
 
-async fn pick_files(tx: mpsc::UnboundedSender<Ev>, srt: bool, stop: Arc<std::sync::atomic::AtomicBool>) {
+async fn pick_files(tx: mpsc::UnboundedSender<Ev>, srt: bool, stop: Arc<std::sync::atomic::AtomicU8>) {
     use std::path::PathBuf;
     let picker = rfd::FileDialog::new()
         .set_title(if srt { "Make subtitles for audio or video" } else { "Transcribe audio or video" })
@@ -1038,7 +1099,8 @@ async fn pick_files(tx: mpsc::UnboundedSender<Ev>, srt: bool, stop: Arc<std::syn
     let mut done: Vec<(PathBuf, String)> = Vec::new();
     for path in files.iter().cloned() {
         let r = match read_file(&tx, path.clone()).await {
-            _ if stop.load(Ordering::Relaxed) => return, // stopped: no further files, nothing saved
+            _ if stop.load(Ordering::Relaxed) == STOP_DROP => return, // stopped: no further files, nothing saved
+            _ if stop.load(Ordering::Relaxed) == STOP_KEEP => break, // stopped: save the files done
             Ok(x) => {
                 let (reply, back) = tokio::sync::oneshot::channel();
                 if tx.send(Ev::File(x, srt, reply)).is_err() {
@@ -1048,14 +1110,18 @@ async fn pick_files(tx: mpsc::UnboundedSender<Ev>, srt: bool, stop: Arc<std::syn
             }
             Err(e) => Err(e),
         };
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) == STOP_DROP {
             return;
         }
         match r {
             Ok(text) => done.push((path, text)),
+            Err(e) if e == crate::asr::STOPPED => {} // stopped before any of it was done
             Err(e) => {
                 let _ = tx.send(Ev::FileSaved(Err(format!("{}: {e}", file_name(&path)))));
             }
+        }
+        if stop.load(Ordering::Relaxed) == STOP_KEEP {
+            break; // this one's part is in `done`, no further files
         }
     }
     let Some((first, _)) = done.first() else { return };
@@ -1107,7 +1173,7 @@ fn write_audio(out: &std::path::Path, (pcm, rate): &(Vec<f32>, u32), opus: bool)
 
 /// Tray "Voice a file", like pick_files the other way: pick text files, voice them all (failures reported as they
 /// happen), then one save dialog (several files: a folder); each saved file is shown in the file manager.
-async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool, stop: Arc<std::sync::atomic::AtomicBool>) {
+async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool, stop: Arc<std::sync::atomic::AtomicU8>) {
     use std::path::PathBuf;
     let picker = rfd::FileDialog::new()
         .set_title("Voice text files")
@@ -1120,7 +1186,8 @@ async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool, stop: Arc<st
     for path in files {
         let name = file_name(&path);
         let r = match read_text(&path) {
-            _ if stop.load(Ordering::Relaxed) => return, // stopped: no further files, nothing saved
+            _ if stop.load(Ordering::Relaxed) == STOP_DROP => return, // stopped: no further files, nothing saved
+            _ if stop.load(Ordering::Relaxed) == STOP_KEEP => break, // stopped: save the files done
             Ok(text) => {
                 let (reply, back) = tokio::sync::oneshot::channel();
                 if tx.send(Ev::VoiceText(name.clone(), text, reply)).is_err() {
@@ -1130,14 +1197,19 @@ async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool, stop: Arc<st
             }
             Err(e) => Err(e),
         };
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) == STOP_DROP {
             return;
         }
         match r {
             Ok(audio) => done.push((path, audio)),
+            #[cfg(target_os = "macos")]
+            Err(e) if e == crate::tts::STOPPED => {} // stopped before any of it was done
             Err(e) => {
                 let _ = tx.send(Ev::VoiceSaved(Err(format!("{name}: {e}"))));
             }
+        }
+        if stop.load(Ordering::Relaxed) == STOP_KEEP {
+            break; // this one's part is in `done`, no further files
         }
     }
     let Some((first, _)) = done.first() else { return };
@@ -1339,6 +1411,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         done: None,
         last: String::new(),
         rec_since: None,
+        job_since: None,
+        job_size: None,
+        phase: Default::default(),
         tx: tx.clone(),
     };
     // The tray on this (main) thread, everything else on the app thread's runtime.
@@ -1505,12 +1580,12 @@ async fn main_loop(
         });
     }
     {
-        // While recording: redraw every second for the take's length in the status line.
+        // While recording or a file job runs: redraw every second for the time in the status line.
         let tray = tray.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                if tray.update(|t: &mut Tray| t.rec_since.is_some()).await.is_none() {
+                if tray.update(|t: &mut Tray| t.rec_since.is_some() || t.job_since.is_some()).await.is_none() {
                     break;
                 }
             }
@@ -1534,7 +1609,7 @@ async fn main_loop(
     let mut voicing = 0usize; // texts being voiced (a file, from the tray or `dictation voice`)
     // Stop the running file job (Ev::StopFile): voicing checks it per chunk, a tray batch before each file; the
     // speech model has its own flag (asr::STOP). Cleared when a new job starts with nothing running.
-    let stop_files = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_files = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0, STOP_DROP or STOP_KEEP
     // What runs now (None: nothing), as a notification line.
     macro_rules! busy_with {
         () => {
@@ -1655,7 +1730,13 @@ async fn main_loop(
             }
             Ev::Reading(r) => {
                 reading = r.is_some();
-                tray.update(move |t: &mut Tray| t.reading = r.map(|(name, done)| (name, (done * 100.0) as u32))).await;
+                tray.update(move |t: &mut Tray| {
+                    if let Some((_, _, bytes)) = &r {
+                        t.job_size = Some(format!("{:.1} MB file", *bytes as f64 / 1e6));
+                    }
+                    t.reading = r.map(|(name, done, _)| (name, (done * 100.0) as u32));
+                })
+                .await;
                 continue;
             }
             Ev::Progress(done) => {
@@ -1670,13 +1751,13 @@ async fn main_loop(
                         held = None; // not started by the shortcut: its release must not stop it
                         Ev::Toggle
                     }
-                    Command::Stop => {
+                    Command::Stop { keep } => {
                         let file = rec.is_none() && (files > 0 || reading || voicing > 0);
                         extra = serde_json::json!({"stopped": rec.is_some() || file});
                         if rec.is_some() {
                             Ev::Toggle
                         } else if file {
-                            Ev::StopFile // no take: the file job
+                            Ev::StopFile(keep) // no take: the file job
                         } else {
                             Ev::Tick
                         }
@@ -1872,7 +1953,8 @@ async fn main_loop(
                 })
                 .await;
             }
-            Ev::File(_, _, reply) if busy_with!().is_some_and(|w| w != "A file is being transcribed") => {
+            // Also a second file: one at a time (a tray batch sends the next when the last is done, after Ev::FileDone).
+            Ev::File(_, _, reply) if busy_with!().is_some() => {
                 let _ = reply.send(Err(format!("{}; try again when it's done", busy_with!().unwrap_or_default())));
             }
             Ev::File(x, srt, reply) => {
@@ -1886,9 +1968,12 @@ async fn main_loop(
                     }
                     if files == 0 {
                         crate::asr::STOP.store(false, Ordering::Relaxed); // a new job, not one stopped before
+                        crate::asr::KEEP.store(false, Ordering::Relaxed);
                     }
                     busy += 1;
                     files += 1;
+                    let size = format!("{} of audio", mmss((x.len() / crate::RATE) as u64));
+                    tray.update(move |t: &mut Tray| t.job_size = Some(size)).await;
                     let _ = jobs.send(Job::File(x, srt, reply));
                     if state == State::Idle {
                         state = State::Transcribing;
@@ -1898,30 +1983,31 @@ async fn main_loop(
             }
             Ev::PickFiles(srt) => match busy_with!() {
                 None => {
-                    stop_files.store(false, Ordering::Relaxed);
+                    stop_files.store(0, Ordering::Relaxed);
                     tokio::spawn(pick_files(tx.clone(), srt, stop_files.clone()));
                 }
-                Some("A file is being transcribed") => drop(tokio::spawn(pick_files(tx.clone(), srt, stop_files.clone()))),
                 Some(what) => notice.show(what, "Transcribing a file is available again when it's done.", "dialog-information").await,
             },
             Ev::PickTextFiles(opus) => match busy_with!() {
                 None => {
-                    stop_files.store(false, Ordering::Relaxed);
+                    stop_files.store(0, Ordering::Relaxed);
                     tokio::spawn(pick_text_files(tx.clone(), opus, stop_files.clone()));
                 }
-                Some("A file is being voiced") => drop(tokio::spawn(pick_text_files(tx.clone(), opus, stop_files.clone()))),
                 Some(what) => notice.show(what, "Voicing a file is available again when it's done.", "dialog-information").await,
             },
-            Ev::VoiceText(_, _, reply) if busy_with!().is_some_and(|w| w != "A file is being voiced") => {
+            // Also a second voicing: one file at a time (a tray batch sends the next when the last is done).
+            Ev::VoiceText(_, _, reply) if busy_with!().is_some() => {
                 let _ = reply.send(Err(format!("{}; try again when it's done", busy_with!().unwrap_or_default())));
             }
             Ev::VoiceText(name, text, reply) => {
                 #[cfg(target_os = "macos")]
                 {
                     if voicing == 0 {
-                        stop_files.store(false, Ordering::Relaxed); // a new job, not one stopped before
+                        stop_files.store(0, Ordering::Relaxed); // a new job, not one stopped before
                     }
                     voicing += 1;
+                    let size = format!("{} words", text.split_whitespace().count());
+                    tray.update(move |t: &mut Tray| t.job_size = Some(size)).await;
                     let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
                     let (job_reply, back) = tokio::sync::oneshot::channel();
                     let voice = crate::tts::by_id(&cfg.speak_model);
@@ -2064,8 +2150,9 @@ async fn main_loop(
                 Some(what) => notice.show(what, "Read aloud is available again when it's done.", "dialog-information").await,
             },
             Ev::SpeakDone => speaking = false,
-            Ev::StopFile => {
+            Ev::StopFile(keep) => {
                 let what = if files > 0 || reading {
+                    crate::asr::KEEP.store(keep, Ordering::Relaxed);
                     crate::asr::STOP.store(true, Ordering::Relaxed);
                     "transcribing"
                 } else if voicing > 0 {
@@ -2074,9 +2161,10 @@ async fn main_loop(
                     ""
                 };
                 if !what.is_empty() {
-                    stop_files.store(true, Ordering::Relaxed);
-                    println!("file: stopped {what}");
-                    notice.show(&format!("Stopped {what}"), "Nothing was saved.", "dialog-information").await;
+                    stop_files.store(if keep { STOP_KEEP } else { STOP_DROP }, Ordering::Relaxed);
+                    println!("file: stopped {what}{}", if keep { ", keeping the part done" } else { "" });
+                    let body = if keep { "Saving the part done." } else { "Nothing was saved." };
+                    notice.show(&format!("Stopped {what}"), body, "dialog-information").await;
                 }
             }
             Ev::VoiceDone => voicing = voicing.saturating_sub(1),
@@ -2265,6 +2353,11 @@ async fn main_loop(
             }
         }
         let (s, m, c, takes) = (state, mem, cfg.clone(), busy.saturating_sub(files));
+        if files == 0 && !reading {
+            // No file being transcribed: a stop meant for one must not reach a take (or the model's load) after it.
+            crate::asr::STOP.store(false, Ordering::Relaxed);
+            crate::asr::KEEP.store(false, Ordering::Relaxed);
+        }
         let stop_label = if files > 0 || reading {
             Some("Stop transcribing")
         } else if voicing > 0 {
@@ -2285,6 +2378,13 @@ async fn main_loop(
             t.state = s;
             t.mem = m;
             t.cfg = c;
+            if stop_label.is_none() {
+                t.job_since = None;
+                t.job_size = None;
+                t.phase.replace(None);
+            } else if t.job_since.is_none() {
+                t.job_since = Some(Instant::now());
+            }
             t.stop_label = stop_label;
         })
         .await;

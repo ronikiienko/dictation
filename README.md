@@ -45,9 +45,9 @@ a second.
 - Shortcut: Ctrl+Alt+Space on macOS, Meta+Y suggested on Linux (the desktop asks you to confirm it). Change it in
   the tray menu.
 - All settings are in the tray menu.
-- Command line: `dictation transcribe <file>…` prints the text of audio/video files (using the running app if it's
-  open), `dictation --help` lists everything. The running app can be controlled from the command line too, with JSON
-  replies: `status`, `start`, `stop` (prints the take's text), `unload`, `download`, `get` (every setting and its
+- Command line: the tray menu's twin, done by the running app with the same limits (one thing at a time).
+  `dictation transcribe <file>…` prints the text of audio/video files, `dictation --help` lists everything. Also with
+  JSON replies: `status`, `start`, `stop` (prints the take's text), `unload`, `download`, `get` (every setting and its
   possible values) and `set <key> <value>`. Tray menu → Terminal command “dictation” makes `dictation` a command
   in any terminal (Linux: a link in `~/.local/bin`; macOS: a link in `/usr/local/bin`, asks for your password;
   Windows: the app's folder added to your Path). Untick to remove it. Handy for scripts and AI agents.

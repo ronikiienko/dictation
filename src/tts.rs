@@ -119,8 +119,8 @@ pub struct TextJob {
     pub text: String,
     /// Per mille done.
     pub progress: Arc<AtomicU32>,
-    /// Set: stop; the reply is Err(STOPPED).
-    pub stop: Arc<std::sync::atomic::AtomicBool>,
+    /// daemon::STOP_DROP: stop, the reply is Err(STOPPED); daemon::STOP_KEEP: stop, the reply is the audio made so far.
+    pub stop: Arc<std::sync::atomic::AtomicU8>,
     /// -> mono samples and their rate.
     pub reply: tokio::sync::oneshot::Sender<Result<(Vec<f32>, u32), String>>,
 }
@@ -184,18 +184,20 @@ fn voice_text(
     voice: &Voice,
     text: &str,
     progress: &AtomicU32,
-    stop: &std::sync::atomic::AtomicBool,
+    stop: &std::sync::atomic::AtomicU8,
 ) -> Result<Vec<f32>, String> {
     let total = text.len().max(1) as f64;
     let rate = tts.sample_rate() as f64;
     let (mut done, mut pcm) = (0usize, Vec::new());
-    for line in text.split_inclusive('\n') {
+    'lines: for line in text.split_inclusive('\n') {
         let words = line.trim();
         if words.chars().any(char::is_alphanumeric) {
             let start = pcm.len();
             for chunk in tts.stream(words).map_err(|e| e.to_string())? {
-                if stop.load(Ordering::Relaxed) {
-                    return Err(STOPPED.into());
+                match stop.load(Ordering::Relaxed) {
+                    0 => {}
+                    crate::daemon::STOP_KEEP if !pcm.is_empty() => break 'lines,
+                    _ => return Err(STOPPED.into()),
                 }
                 pcm.extend(chunk.map_err(|e| e.to_string())?);
                 let made = (pcm.len() - start) as f64 / rate / voice.secs_per_char;
@@ -210,15 +212,6 @@ fn voice_text(
         return Err("no text to voice".into());
     }
     Ok(pcm)
-}
-
-/// Voice `text` in this process (the app isn't running): loads the voice model, then like a TextJob.
-pub fn voice_here(voice: &'static Voice, text: &str, progress: &AtomicU32) -> Result<(Vec<f32>, u32), String> {
-    if !voice.installed() {
-        return Err(not_downloaded(voice));
-    }
-    let s = load(voice)?;
-    Ok((voice_text(&s, voice, text, progress, &std::sync::atomic::AtomicBool::new(false))?, s.sample_rate()))
 }
 
 /// Load `voice` unless it's the one loaded.
