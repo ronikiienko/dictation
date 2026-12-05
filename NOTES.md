@@ -1798,8 +1798,8 @@ Voice models are a list like the dictation models (`tts::VOICES`, config `speak_
 labelled with where they run): downloaded only from that menu (65 MB into models/phonon-31m-en/, pinned revisions,
 SHA-256), loaded on a press, freed after 60 s idle. A press during a read: same text selected or none = stop, other
 text = read that. First version (2026-12-02, Cmd+C only): 152 chars -> 8.5 s audio, warm 360-400 ms to first audio,
-all audio made in 0.95 s; app RSS ~390 MB with it loaded (ASR unloaded). Not done: Linux/Windows (portal shortcut,
-primary selection / UI Automation), a voice choice, the llm-speed speed-ups (2-4 threads, q8 flow head). Cargo.lock
+all audio made in 0.95 s; app RSS ~390 MB with it loaded (ASR unloaded). Not done: Windows (UI Automation; Linux done
+2026-12-05, see "Read aloud and voicing files on Linux"), a voice choice, the llm-speed speed-ups (2-4 threads, q8 flow head). Cargo.lock
 changed: on Linux the kernel cache key changes (one re-sweep).
 - Models download only when asked, both kinds (2026-12-04): "Download …" in the model's submenu (or `dictation
   download`); a shortcut or tray click without a model says where; a partial download resumes from that item, not
@@ -1928,6 +1928,25 @@ Decisions (user, 2026-11-28):
   block recomputed in the backward pass. 66 s take: peak 1.5 GB allocated, 22.5 s per step; ~3 min per pass over 6.6
   min of audio (the TDT loss's Python loop over anti-diagonals dominates). transformers' TDT loss wrapper casts ids to
   int32 (gather on MPS rejects) -> tdt_loss called directly with int64.
+
+### Read aloud and voicing files on Linux (2026-12-05, Ryzen 5600H, measured)
+Same code as macOS (src/tts.rs), now built on macOS + Linux: build.rs sets `cfg(tts)` for both, `ptts` is a
+dependency on both (it was in Cargo.lock already, so the kernel cache key didn't change). Windows: still not built.
+- Selection: the primary selection (the text last highlighted anywhere) via arboard's wayland-data-control; no
+  simulated keys, clipboard untouched. 1-10 ms.
+- Shortcut: a second portal shortcut "speak" next to "toggle", set in the desktop's shortcut settings (tray "Set /
+  Change read aloud shortcut…" opens the portal dialog, like dictation's). Preferred triggers must be in the XDG
+  shortcuts format (`CTRL+ALT+r`, `LOGO+y`): with "Ctrl+Alt+R" KDE stored no default at all. The dictation one
+  ("Meta+Y") had the same problem since the start; fixed to `LOGO+y` (only matters for a new install).
+- Tray: Read aloud model (download), Voice a file, read-aloud shortcut; `dictation voice`, `get`/`set speak_model`.
+- Speed (Phonon 31m q8, CPU, stock threads; reads by the user from the app log): 289 chars -> 20.1 s audio in 4.31 s
+  (4.7x real time, first press incl. 0.57 s model load); 374 chars -> 27.1 s in 4.88 s (5.6x). First audio 120-210
+  ms after the press when loaded (782 ms on the first, with the load). M1: ~9x on reads, 12.6x voicing a file.
+- **Speed left on the table (not measured):** xn (ptts's tensor library) picks its AVX q8 kernels at compile time
+  (`#[cfg(target_feature = "avx")]`, xn quantized/mod.rs, k_quants.rs), not at run time. Our x86-64 build doesn't
+  enable AVX, so the q8 matrix products here run the plain scalar fallback (the M1 gets NEON by default). Options:
+  build with AVX2/FMA (`-C target-cpu=x86-64-v3`: the whole binary then won't start on pre-2013 CPUs), or a patched
+  xn with run-time detection. Also not tried here: llm-speed's speed-ups (2-4 threads, q8 flow head).
 
 ### Fine-tuning on the Linux laptop, teachers, and fixing from chat context (2026-11-29, Ryzen 5600H + RTX 3050 Ti, measured)
 - **Data**: the Mac's takes copied to a local network share (path via `SHARE` env in the scripts), with the Mac's

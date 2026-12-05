@@ -1,10 +1,10 @@
-//! Read selection aloud (macOS only): select text anywhere, press the read-aloud shortcut (config `speak_shortcut`),
-//! the voice model (config `speak_model`, VOICES) reads it. A press during a read stops it, or with other text
-//! selected reads that. The selection comes from the focused element through Accessibility, else from a simulated
-//! Cmd+C (the clipboard's text is put back after). The voice model is downloaded only when asked (tray menu "Read
+//! Read selection aloud (macOS, Linux): select text anywhere, press the read-aloud shortcut (macOS: config
+//! `speak_shortcut`; Linux: the desktop's shortcut settings, portal), the voice model (config `speak_model`, VOICES)
+//! reads it. A press during a read stops it, or with other text selected reads that. macOS: the selection comes from
+//! the focused element through Accessibility, else from a simulated Cmd+C (the clipboard's text is put back after).
+//! Linux: the primary selection (the text last selected, clipboard untouched). The voice model is downloaded only when asked (tray menu "Read
 //! aloud model"), into `models/<id>/`; it's loaded on a press and freed after a minute without one.
 use crate::models::{self, File};
-use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::collections::VecDeque;
@@ -295,7 +295,7 @@ fn reader(mut inbox: Inbox, report: impl Fn(&str, &str), done: impl Fn()) {
                 let (text, copy_ms) = copy.join().unwrap_or((None, 0.0));
                 let Some(text) = text else {
                     println!("tts: nothing copied ({copy_ms:.0} ms)");
-                    report("Nothing to read", "Select some text first (Dictation needs Accessibility to copy it).");
+                    report("Nothing to read", NOTHING_SELECTED);
                     continue;
                 };
                 (text, t, copy_ms)
@@ -445,6 +445,27 @@ fn speak(
     }
 }
 
+/// The notice when no selected text was found.
+#[cfg(target_os = "macos")]
+const NOTHING_SELECTED: &str = "Select some text first (Dictation needs Accessibility to copy it).";
+#[cfg(not(target_os = "macos"))]
+const NOTHING_SELECTED: &str = "Select some text first.";
+
+/// The selected text: the primary selection (the text last selected anywhere; the clipboard is untouched).
+#[cfg(target_os = "linux")]
+fn selection() -> Option<String> {
+    use arboard::{GetExtLinux, LinuxClipboardKind};
+    let t = Instant::now();
+    let text = arboard::Clipboard::new()
+        .and_then(|mut cb| cb.get().clipboard(LinuxClipboardKind::Primary).text())
+        .map_err(|e| eprintln!("tts: primary selection: {e}"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    println!("tts: primary selection in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    text
+}
+
+#[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceFlagsState(state: i32) -> u64;
@@ -452,6 +473,7 @@ unsafe extern "C" {
 }
 
 /// The selected text: asked from the focused element through Accessibility, else copied with Cmd+C.
+#[cfg(target_os = "macos")]
 fn selection() -> Option<String> {
     let t = Instant::now();
     if let Some(text) = selected_text() {
@@ -463,6 +485,7 @@ fn selection() -> Option<String> {
     text
 }
 
+#[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXUIElementCreateSystemWide() -> *const std::ffi::c_void;
@@ -474,6 +497,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
@@ -483,6 +507,7 @@ unsafe extern "C" {
 
 /// The focused element's selected text (kAXSelectedTextAttribute), None if the app doesn't offer it or nothing is
 /// selected. Works while the shortcut's keys are still held.
+#[cfg(target_os = "macos")]
 fn selected_text() -> Option<String> {
     use objc2_foundation::NSString;
     // The returned object, released when dropped.
@@ -513,7 +538,9 @@ fn selected_text() -> Option<String> {
 /// The selected text via Cmd+C; the clipboard's text is put back after (other clipboard content is lost). Waits until
 /// the shortcut's keys are let go first, else the app would get Ctrl+Option+Cmd+C (Cmd+C with only the Command flag
 /// set, from a private-state event source, still didn't copy while they were held).
+#[cfg(target_os = "macos")]
 fn copy_selection() -> Option<String> {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
     let mut kb = Enigo::new(&Settings { open_prompt_to_get_permissions: false, ..Default::default() }).ok()?;
     let mut cb = arboard::Clipboard::new().ok()?;
     let t = Instant::now();

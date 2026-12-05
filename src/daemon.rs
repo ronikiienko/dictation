@@ -53,7 +53,7 @@ pub enum Ev {
     PickKey(bool),
     /// The key picked for it.
     KeyPicked(bool, String),
-    /// macOS: download the chosen voice model (read aloud).
+    /// Download the chosen voice model (read aloud).
     VoiceDownload,
     /// Its download ended.
     VoiceDownloaded(Result<(), String>),
@@ -67,6 +67,8 @@ pub enum Ev {
     UnloadNow,
     /// The global shortcut now in effect ("" = none).
     Shortcut(String),
+    /// Linux: the read-aloud shortcut now in effect (portal; "" = none).
+    SpeakShortcut(String),
     /// macOS/Windows: the chosen shortcut could not be registered (why).
     ShortcutFailed(String),
     EngineLoaded(Result<String, String>),
@@ -349,12 +351,14 @@ struct Tray {
     state: State,
     mem: Mem,
     shortcut: String,
+    /// Linux: the read-aloud shortcut in effect (portal; macOS has it in `cfg.speak_shortcut`).
+    speak_shortcut: String,
     detail: String,
     cfg: Config,
     mics: Vec<(String, String)>,
     /// (percent, checking the SHA-256) while downloading the model.
     download: Option<(u32, bool)>,
-    /// macOS: the voice model's download, % done.
+    /// The voice model's download, % done.
     voice_download: Option<u32>,
     /// The GPU in use (asr::gpu) and every one there is (name, kind).
     gpu: String,
@@ -365,7 +369,7 @@ struct Tray {
     progress: Option<u32>,
     /// While a file is read before transcribing: (its name, percent done).
     reading: Option<(String, u32)>,
-    /// macOS: a text file being voiced (name, % done).
+    /// A text file being voiced (name, % done).
     voicing: Option<(String, u32)>,
     /// Read aloud runs (a press forwarded until its read is done): the status window shows it.
     speaking: bool,
@@ -498,8 +502,8 @@ impl Tray {
         self.key_menu("Dictation shortcut", false, &c.shortcut, &self.shortcut, |c, k| c.shortcut = k)
     }
 
-    /// macOS: "Read aloud model" (src/tts.rs): the voice model, downloaded from here.
-    #[cfg(target_os = "macos")]
+    /// "Read aloud model" (src/tts.rs): the voice model, downloaded from here.
+    #[cfg(tts)]
     fn read_aloud_model_item(&self) -> tray::Item {
         use tray::Item::*;
         let chosen = crate::tts::by_id(&self.cfg.speak_model);
@@ -527,9 +531,17 @@ impl Tray {
         Sub { label: "Read aloud model".into(), items }
     }
 
-    /// macOS: "Read aloud shortcut".
-    #[cfg(target_os = "macos")]
+    /// "Read aloud shortcut". Linux: the desktop's shortcut settings (portal), like the dictation one.
+    #[cfg(tts)]
     fn read_aloud_shortcut_item(&self) -> tray::Item {
+        if cfg!(target_os = "linux") {
+            let s = &self.speak_shortcut;
+            return tray::Item::Action {
+                label: if s.is_empty() { "Set read aloud shortcut…".into() } else { format!("Change read aloud shortcut ({s})…") },
+                enabled: true,
+                click: self.send(|| Ev::ConfigureShortcut),
+            };
+        }
         let c = &self.cfg;
         self.key_menu("Read aloud shortcut", true, &c.speak_shortcut, &c.speak_shortcut, |c, k| c.speak_shortcut = k)
     }
@@ -770,7 +782,7 @@ impl tray::Model for Tray {
                 ],
             },
         ]);
-        #[cfg(target_os = "macos")]
+        #[cfg(tts)]
         items.push(Sub {
             label: "Voice a file".into(),
             items: vec![
@@ -802,7 +814,7 @@ impl tray::Model for Tray {
                 },
             },
         ]);
-        #[cfg(target_os = "macos")]
+        #[cfg(tts)]
         items.push(self.read_aloud_model_item());
         items.extend([
             Sub {
@@ -885,7 +897,7 @@ impl tray::Model for Tray {
             },
             self.shortcut_item(),
         ]);
-        #[cfg(target_os = "macos")]
+        #[cfg(tts)]
         items.push(self.read_aloud_shortcut_item());
         items.extend([
             Separator,
@@ -924,20 +936,31 @@ async fn shortcut_task(tx: mpsc::UnboundedSender<Ev>, mut configure: mpsc::Unbou
     }
     let gs = GlobalShortcuts::new().await?;
     let session = gs.create_session(Default::default()).await?;
-    let wanted = [NewShortcut::new("toggle", "Start / stop dictation").preferred_trigger("Meta+Y")];
+    let wanted = [
+        NewShortcut::new("toggle", "Start / stop dictation").preferred_trigger("LOGO+y"),
+        NewShortcut::new("speak", "Read the selected text aloud").preferred_trigger("CTRL+ALT+r"),
+    ];
     let bound = gs.bind_shortcuts(&session, &wanted, None, Default::default()).await?.response()?;
-    let describe = |s: &[Shortcut]| {
-        s.iter().find(|s| s.id() == "toggle").map(|s| s.trigger_description().to_string()).unwrap_or_default()
+    let describe = |s: &[Shortcut], id: &str| {
+        s.iter().find(|s| s.id() == id).map(|s| s.trigger_description().to_string()).unwrap_or_default()
     };
-    let _ = tx.send(Ev::Shortcut(describe(bound.shortcuts())));
+    let tell = |s: &[Shortcut]| {
+        let _ = tx.send(Ev::Shortcut(describe(s, "toggle")));
+        let _ = tx.send(Ev::SpeakShortcut(describe(s, "speak")));
+    };
+    tell(bound.shortcuts());
     let mut activated = gs.receive_activated().await?;
     let mut deactivated = gs.receive_deactivated().await?;
     let mut changed = gs.receive_shortcuts_changed().await?;
     loop {
         tokio::select! {
-            Some(a) = activated.next() => if a.shortcut_id() == "toggle" { let _ = tx.send(Ev::ShortcutDown(Instant::now())); },
+            Some(a) = activated.next() => match a.shortcut_id() {
+                "toggle" => { let _ = tx.send(Ev::ShortcutDown(Instant::now())); }
+                "speak" => { let _ = tx.send(Ev::Speak); }
+                _ => {}
+            },
             Some(d) = deactivated.next() => if d.shortcut_id() == "toggle" { let _ = tx.send(Ev::ShortcutUp(Instant::now())); },
-            Some(c) = changed.next() => { let _ = tx.send(Ev::Shortcut(describe(c.shortcuts()))); },
+            Some(c) = changed.next() => tell(c.shortcuts()),
             Some(()) = configure.recv() => {
                 if gs.version() >= 2 {
                     if let Err(e) = gs.configure_shortcuts(&session, None, Default::default()).await {
@@ -1206,7 +1229,7 @@ async fn pick_text_files(tx: mpsc::UnboundedSender<Ev>, opus: bool, stop: Arc<st
         }
         match r {
             Ok(audio) => done.push((path, audio)),
-            #[cfg(target_os = "macos")]
+            #[cfg(tts)]
             Err(e) if e == crate::tts::STOPPED => {} // stopped before any of it was done
             Err(e) => {
                 let _ = tx.send(Ev::VoiceSaved(Err(format!("{name}: {e}"))));
@@ -1396,6 +1419,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         state,
         mem: Mem::Unloaded,
         shortcut: String::new(),
+        speak_shortcut: String::new(),
         detail: String::new(),
         cfg: cfg.clone(),
         mics: audio::input_devices(),
@@ -1642,7 +1666,7 @@ async fn main_loop(
     let mut sweep_tried = false; // once per run: a failed sweep is not retried (takes still work, first ones slower)
     let mut restart = false; // another GPU chosen: restart once no take is running
     let cpu = cfg.cpu; // fixed for this run: switching restarts the app
-    #[cfg(target_os = "macos")]
+    #[cfg(tts)]
     let speak = {
         let tx = tx.clone();
         let done = tx.clone();
@@ -2005,7 +2029,7 @@ async fn main_loop(
                 let _ = reply.send(Err(format!("{}; try again when it's done", busy_with!().unwrap_or_default())));
             }
             Ev::VoiceText(name, text, reply) => {
-                #[cfg(target_os = "macos")]
+                #[cfg(tts)]
                 {
                     if voicing == 0 {
                         stop_files.store(0, Ordering::Relaxed); // a new job, not one stopped before
@@ -2040,8 +2064,8 @@ async fn main_loop(
                         });
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
-                let _ = (name, text, reply.send(Err("voicing files is macOS only for now".into())));
+                #[cfg(not(tts))]
+                let _ = (name, text, reply.send(Err("voicing files is macOS and Linux only for now".into())));
             }
             Ev::VoiceSaved(r) => match r {
                 Ok((name, out)) => {
@@ -2149,7 +2173,7 @@ async fn main_loop(
                 // The read itself: the shortcut stops or switches it (src/tts.rs).
                 None | Some("Reading aloud") => {
                     speaking = true;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(tts)]
                     let _ = speak.send(crate::tts::Msg::Press(crate::tts::by_id(&cfg.speak_model)));
                 }
                 Some(what) => notice.show(what, "Read aloud is available again when it's done.", "dialog-information").await,
@@ -2213,6 +2237,10 @@ async fn main_loop(
                 shortcut = s.clone();
                 tray.update(move |t: &mut Tray| t.shortcut = s).await;
             }
+            Ev::SpeakShortcut(s) => {
+                println!("read-aloud shortcut: {s}");
+                tray.update(move |t: &mut Tray| t.speak_shortcut = s).await;
+            }
             Ev::ConfigureShortcut => {
                 let _ = configure_tx.send(());
             }
@@ -2226,7 +2254,7 @@ async fn main_loop(
                 });
             }
             Ev::VoiceDownload => {
-                #[cfg(target_os = "macos")]
+                #[cfg(tts)]
                 if tray.update(|t: &mut Tray| t.voice_download.replace(0)).await.flatten().is_none() {
                     let voice = crate::tts::by_id(&cfg.speak_model);
                     let p = Arc::new(models::Progress::default());

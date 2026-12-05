@@ -35,8 +35,8 @@ pub struct Config {
     /// macOS: the read-aloud shortcut, reads the selected text aloud (src/tts.rs; "" = off).
     #[cfg_attr(not(target_os = "macos"), serde(skip_serializing))]
     pub speak_shortcut: String,
-    /// macOS: the voice model that reads aloud (tts::VOICES id), downloaded from the tray menu.
-    #[cfg_attr(not(target_os = "macos"), serde(skip_serializing))]
+    /// macOS, Linux: the voice model that reads aloud (tts::VOICES id), downloaded from the tray menu.
+    #[cfg_attr(not(tts), serde(skip_serializing))]
     pub speak_model: String,
 }
 

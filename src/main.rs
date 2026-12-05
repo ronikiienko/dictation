@@ -8,7 +8,7 @@
 //!   dictation transcribe [--srt] <file>...   text (or subtitles, .srt format) of audio/video files on stdout (by
 //!                        the running app)
 //! Every command is the tray menu's twin: done by the running app, under the same limits.
-//!   dictation voice [--opus] <file>...   macOS: text files read aloud into .wav (.opus) files next to them
+//!   dictation voice [--opus] <file>...   macOS, Linux: text files read aloud into .wav (.opus) files next to them
 //!   dictation sweep      compile (and tune, if enabled) GPU kernels for every take length ahead of time. The tray
 //!                        app does this by itself (once per GPU, again only after Cargo.lock or rustc change).
 //!                        Not on macOS (no GPU path).
@@ -237,7 +237,7 @@ usage:
                                  mp4, mov, mkv, webm (the sound track). Progress and errors go to stderr, the text
                                  to stdout.
   dictation transcribe --srt <file>...   the same as subtitles (.srt) with timings
-  dictation voice <file>...      macOS: read text files aloud into audio files with the read-aloud voice model,
+  dictation voice <file>...      macOS, Linux: read text files aloud into audio files with the read-aloud voice model,
                                  each one's .wav written next to it (\" (2)\" added if the name is taken), its path
                                  printed
   dictation voice --opus <file>...   the same as Opus (.opus; ~8x smaller, QuickTime can't play it)

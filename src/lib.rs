@@ -13,7 +13,7 @@ pub mod overlay;
 pub mod perms;
 pub mod subtitles;
 pub mod tray;
-#[cfg(target_os = "macos")]
+#[cfg(tts)]
 pub mod tts;
 
 use std::path::PathBuf;

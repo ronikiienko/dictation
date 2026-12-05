@@ -20,7 +20,13 @@ fn main() {
     println!("cargo:rustc-env=DICTATION_BUILD_KEY={key:016x}");
     // `cfg(gpu)`: the GPU path (burn/CubeCL, Vulkan) is built everywhere except macOS (Neural Engine or CPU there).
     println!("cargo::rustc-check-cfg=cfg(gpu)");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os != "macos" {
         println!("cargo:rustc-cfg=gpu");
+    }
+    // `cfg(tts)`: read aloud and voicing files (src/tts.rs), macOS and Linux (not Windows yet).
+    println!("cargo::rustc-check-cfg=cfg(tts)");
+    if os == "macos" || os == "linux" {
+        println!("cargo:rustc-cfg=tts");
     }
 }
