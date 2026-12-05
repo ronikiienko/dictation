@@ -1947,6 +1947,15 @@ dependency on both (it was in Cargo.lock already, so the kernel cache key didn't
   enable AVX, so the q8 matrix products here run the plain scalar fallback (the M1 gets NEON by default). Options:
   build with AVX2/FMA (`-C target-cpu=x86-64-v3`: the whole binary then won't start on pre-2013 CPUs), or a patched
   xn with run-time detection. Also not tried here: llm-speed's speed-ups (2-4 threads, q8 flow head).
+- Keep read aloud model loaded (2026-12-05): config `speak_keep_loaded` (the same choices as dictation's
+  keep_loaded: after each read, 1 min, 10 min, always; default 1 min = the old fixed 60 s), tray submenu with
+  "Unload now", `dictation set speak_keep_loaded`. Written for bigger voice models to come (GPU, seconds to load):
+  "always" loads the model at start, on a settings change and after its download, like dictation's. The sound output
+  closes after 60 s without a read whatever the setting (an open output can keep Bluetooth headphones awake or stop
+  them switching device). The reader thread (tts.rs) gets the setting as a message (Msg::Keep) and waits on whichever
+  timer is next. Tested by command on Linux: always -> loaded at once (0.62 s); after-take -> unloaded at once and
+  after a voiced file; one-minute -> unloaded 60-65 s after; a voiced file (`dictation voice`) transcribed back word
+  for word. Not tested: the tray submenu and Unload now.
 
 ### Fine-tuning on the Linux laptop, teachers, and fixing from chat context (2026-11-29, Ryzen 5600H + RTX 3050 Ti, measured)
 - **Data**: the Mac's takes copied to a local network share (path via `SHARE` env in the scripts), with the Mac's

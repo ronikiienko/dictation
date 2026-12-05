@@ -38,6 +38,9 @@ pub struct Config {
     /// macOS, Linux: the voice model that reads aloud (tts::VOICES id), downloaded from the tray menu.
     #[cfg_attr(not(tts), serde(skip_serializing))]
     pub speak_model: String,
+    /// macOS, Linux: when to free the voice model (src/tts.rs); "always" also loads it at start.
+    #[cfg_attr(not(tts), serde(skip_serializing))]
+    pub speak_keep_loaded: KeepLoaded,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -98,6 +101,7 @@ impl Default for Config {
             shortcut: "Ctrl+Alt+Space".into(),
             speak_shortcut: "Ctrl+Alt+R".into(),
             speak_model: "phonon-31m-en".into(),
+            speak_keep_loaded: KeepLoaded::OneMinute,
         }
     }
 }

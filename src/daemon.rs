@@ -97,6 +97,8 @@ pub enum Ev {
     Swept(Result<String, String>),
     /// The speak shortcut was pressed (read the selection aloud, or stop).
     Speak,
+    /// Tray "Unload now" under "Keep read aloud model loaded".
+    SpeakUnload,
     /// macOS: a read-aloud press handled to the end (the read finished or stopped, or nothing to read).
     SpeakDone,
     /// A text voiced (or failed): one less voicing running.
@@ -531,6 +533,33 @@ impl Tray {
         Sub { label: "Read aloud model".into(), items }
     }
 
+    /// "Keep read aloud model loaded": like dictation's, for the voice model.
+    #[cfg(tts)]
+    fn read_aloud_keep_item(&self) -> tray::Item {
+        use tray::Item::*;
+        const KEEP_SPEAK: [(KeepLoaded, &str); 4] = [
+            (KeepLoaded::AfterTake, "Unload right after each read"),
+            (KeepLoaded::OneMinute, "1 minute after the last read"),
+            (KeepLoaded::TenMinutes, "10 minutes after the last read"),
+            (KeepLoaded::Always, "Always"),
+        ];
+        Sub {
+            label: "Keep read aloud model loaded".into(),
+            items: vec![
+                Radio {
+                    options: KEEP_SPEAK.iter().map(|&(k, l)| (l.to_string(), self.setting(move |c| c.speak_keep_loaded = k))).collect(),
+                    selected: KEEP_SPEAK.iter().position(|&(k, _)| k == self.cfg.speak_keep_loaded).unwrap_or(1),
+                },
+                Separator,
+                Action {
+                    label: "Unload now".into(),
+                    enabled: crate::tts::LOADED.load(Ordering::Relaxed),
+                    click: self.send(|| Ev::SpeakUnload),
+                },
+            ],
+        }
+    }
+
     /// "Read aloud shortcut". Linux: the desktop's shortcut settings (portal), like the dictation one.
     #[cfg(tts)]
     fn read_aloud_shortcut_item(&self) -> tray::Item {
@@ -815,7 +844,7 @@ impl tray::Model for Tray {
             },
         ]);
         #[cfg(tts)]
-        items.push(self.read_aloud_model_item());
+        items.extend([self.read_aloud_model_item(), self.read_aloud_keep_item()]);
         items.extend([
             Sub {
                 label: "Keep dictation model loaded".into(),
@@ -1679,6 +1708,10 @@ async fn main_loop(
             },
         )
     };
+    #[cfg(tts)]
+    let speak_keep = |cfg: &Config| crate::tts::Msg::Keep(crate::tts::by_id(&cfg.speak_model), cfg.speak_keep_loaded);
+    #[cfg(tts)]
+    let _ = speak.send(speak_keep(&cfg)); // "always": loads it now
     let mut last_text = String::new(); // the last take's text (`dictation status`, `dictation stop`)
     let mut last_error = String::new(); // why the last take failed ("" = it didn't)
     // A command waiting for its reply (sent after the command's event is handled): the reply channel, the notice
@@ -2179,6 +2212,10 @@ async fn main_loop(
                 Some(what) => notice.show(what, "Read aloud is available again when it's done.", "dialog-information").await,
             },
             Ev::SpeakDone => speaking = false,
+            Ev::SpeakUnload => {
+                #[cfg(tts)]
+                let _ = speak.send(crate::tts::Msg::Unload);
+            }
             Ev::StopFile(keep) => {
                 let what = if files > 0 || reading {
                     crate::asr::KEEP.store(keep, Ordering::Relaxed);
@@ -2231,6 +2268,8 @@ async fn main_loop(
                 restart |= new.gpu != cfg.gpu || new.cpu != cfg.cpu || models::by_id(&new.model).id != models::current().id;
                 cfg = new;
                 load_failed = false;
+                #[cfg(tts)]
+                let _ = speak.send(speak_keep(&cfg));
             }
             Ev::Shortcut(s) => {
                 println!("shortcut: {s}");
@@ -2281,7 +2320,11 @@ async fn main_loop(
             Ev::VoiceDownloaded(r) => {
                 tray.update(|t: &mut Tray| t.voice_download = None).await;
                 match r {
-                    Ok(()) => notice.show("Voice model downloaded", "Select text and press the read-aloud shortcut.", "dialog-ok").await,
+                    Ok(()) => {
+                        #[cfg(tts)]
+                        let _ = speak.send(speak_keep(&cfg)); // "always": load it now
+                        notice.show("Voice model downloaded", "Select text and press the read-aloud shortcut.", "dialog-ok").await
+                    }
                     Err(e) => notice.show("Voice model download failed", &e, "dialog-error").await,
                 }
             }

@@ -50,6 +50,7 @@ pub fn get(cfg: &Config) -> Value {
             .map(|v| json!({"id": v.id, "name": v.name, "runs_on": v.runs_on, "downloaded": v.installed(), "size_mb": v.size_mb()}))
             .collect();
         choices["speak_model"] = json!({"values": voices, "note": "download it from the tray menu (Read aloud model)"});
+        choices["speak_keep_loaded"] = json!(["after-take", "one-minute", "ten-minutes", "always"]);
     }
     if !cfg!(target_os = "linux") {
         choices["shortcut"] = json!("e.g. \"Ctrl+Alt+Space\", \"F9\"; \"\" = none");

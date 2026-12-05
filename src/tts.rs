@@ -2,13 +2,17 @@
 //! `speak_shortcut`; Linux: the desktop's shortcut settings, portal), the voice model (config `speak_model`, VOICES)
 //! reads it. A press during a read stops it, or with other text selected reads that. macOS: the selection comes from
 //! the focused element through Accessibility, else from a simulated Cmd+C (the clipboard's text is put back after).
-//! Linux: the primary selection (the text last selected, clipboard untouched). The voice model is downloaded only when asked (tray menu "Read
+//! Linux: the primary selection (the text last selected, clipboard untouched).
+//! How long the model stays loaded is a setting (config `speak_keep_loaded`, like dictation's): after each read, 1 or
+//! 10 minutes after the last, or always (then also loaded at start). The sound output closes after a minute without a
+//! read whatever that setting is. The voice model is downloaded only when asked (tray menu "Read
 //! aloud model"), into `models/<id>/`; it's loaded on a press and freed after a minute without one.
+use crate::config::KeepLoaded;
 use crate::models::{self, File};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -103,8 +107,12 @@ impl Voice {
     }
 }
 
-/// Unload the model after this long without a press.
-const IDLE: Duration = Duration::from_secs(60);
+/// Close the sound output after this long without a read, whatever `speak_keep_loaded` says: an open output can keep
+/// Bluetooth headphones from sleeping or switching to another device. Reopening costs 30-300 ms.
+const OUT_IDLE: Duration = Duration::from_secs(60);
+
+/// A voice model is loaded (the tray's "Unload now").
+pub static LOADED: AtomicBool = AtomicBool::new(false);
 
 /// What the reader thread is asked to do.
 pub enum Msg {
@@ -112,6 +120,11 @@ pub enum Msg {
     Press(&'static Voice),
     /// Voice a whole text into audio (voicing a file).
     Text(TextJob),
+    /// The chosen voice model and how long to keep it loaded: sent at start, on every settings change and after a
+    /// download. With "always" the model is loaded now (if downloaded).
+    Keep(&'static Voice, KeepLoaded),
+    /// Free the model now (tray "Unload now"); after the read if one runs.
+    Unload,
 }
 
 pub struct TextJob {
@@ -130,41 +143,63 @@ pub struct TextJob {
 /// `done()`: a press has been handled to the end (read finished or stopped, or nothing to read).
 pub fn spawn(report: impl Fn(&str, &str) + Send + 'static, done: impl Fn() + Send + 'static) -> Sender<Msg> {
     let (tx, rx) = channel();
-    let inbox = Inbox { rx, jobs: VecDeque::new() };
+    let inbox = Inbox { rx, jobs: VecDeque::new(), keep: KeepLoaded::OneMinute, preload: None, unload: false };
     std::thread::Builder::new().name("tts".into()).spawn(move || reader(inbox, report, done)).expect("tts thread");
     tx
 }
 
-/// The reader's messages: texts to voice that arrive during a read wait in `jobs` until it's over.
+/// The reader's messages: texts to voice that arrive during a read wait in `jobs` until it's over; settings and
+/// unload requests are noted here and acted on when the reader is idle.
 struct Inbox {
     rx: Receiver<Msg>,
     jobs: VecDeque<TextJob>,
+    keep: KeepLoaded,
+    /// The model to load now ("always").
+    preload: Option<&'static Voice>,
+    unload: bool,
 }
 
 impl Inbox {
+    /// Note a setting or unload request; presses and texts are handed back.
+    fn file(&mut self, m: Msg) -> Option<Msg> {
+        match m {
+            Msg::Keep(voice, keep) => {
+                self.keep = keep;
+                self.preload = (keep == KeepLoaded::Always).then_some(voice);
+                None
+            }
+            Msg::Unload => {
+                self.unload = true;
+                None
+            }
+            m => Some(m),
+        }
+    }
     /// Presses waiting (all taken; texts set aside).
     fn pressed(&mut self) -> bool {
         let mut pressed = false;
         while let Ok(m) = self.rx.try_recv() {
-            match m {
-                Msg::Press(_) => pressed = true,
-                Msg::Text(j) => self.jobs.push_back(j),
+            match self.file(m) {
+                Some(Msg::Press(_)) => pressed = true,
+                Some(Msg::Text(j)) => self.jobs.push_back(j),
+                _ => {}
             }
         }
         pressed
     }
     /// A press within `d`.
     fn press_within(&mut self, d: Duration) -> bool {
-        match self.rx.recv_timeout(d) {
-            Ok(Msg::Press(_)) => {
+        let Ok(m) = self.rx.recv_timeout(d) else { return false };
+        match self.file(m) {
+            Some(Msg::Press(_)) => {
                 self.pressed();
                 true
             }
-            Ok(Msg::Text(j)) => {
+            Some(Msg::Text(j)) => {
                 self.jobs.push_back(j);
                 false
             }
-            Err(_) => false,
+            _ => false,
         }
     }
 }
@@ -217,10 +252,18 @@ fn voice_text(
 /// Load `voice` unless it's the one loaded.
 fn ensure(tts: &mut Option<(&'static Voice, ptts::synth::Synth)>, voice: &'static Voice) -> Result<(), String> {
     if tts.as_ref().is_none_or(|(v, _)| v.id != voice.id) {
-        *tts = None; // another voice model chosen: free the old one first
+        unload(tts); // another voice model chosen: free the old one first
         *tts = Some((voice, load(voice)?));
+        LOADED.store(true, Ordering::Relaxed);
     }
     Ok(())
+}
+
+fn unload(tts: &mut Option<(&'static Voice, ptts::synth::Synth)>) {
+    if let Some((v, _)) = tts.take() {
+        LOADED.store(false, Ordering::Relaxed);
+        println!("tts: {} unloaded", v.name);
+    }
 }
 
 fn reader(mut inbox: Inbox, report: impl Fn(&str, &str), done: impl Fn()) {
@@ -231,19 +274,63 @@ fn reader(mut inbox: Inbox, report: impl Fn(&str, &str), done: impl Fn()) {
     // A press during a read with other text selected: read that next (text, when pressed, ms to get it).
     let mut next: Option<(String, Instant, f64)> = None;
     let mut press = false; // the last message handled was a press: say when it's all done
+    let mut idle_since = Instant::now(); // the end of the last read or voiced text
+    let mut used = false; // the last turn read or voiced something (or tried to)
     loop {
         let mut sink_ms = 0.0;
         if next.is_none() && press {
             press = false;
             done();
         }
+        if std::mem::take(&mut used) {
+            idle_since = Instant::now();
+        }
         let (text, t, copy_ms) = match next.take() {
-            Some(n) => n,
+            Some(n) => {
+                used = true;
+                n
+            }
             None => {
                 let msg = match inbox.jobs.pop_front() {
                     Some(j) => Ok(Msg::Text(j)),
-                    None => inbox.rx.recv_timeout(IDLE),
+                    None => {
+                        // Idle: settings and timers first, then wait for the next message or timer.
+                        if std::mem::take(&mut inbox.unload) {
+                            out = None;
+                            unload(&mut tts);
+                        }
+                        if let Some(v) = inbox.preload.take().filter(|v| v.installed()) {
+                            if let Err(e) = ensure(&mut tts, v) {
+                                eprintln!("tts: {e}");
+                            }
+                        }
+                        let idle = idle_since.elapsed();
+                        if out.is_some() && idle >= OUT_IDLE {
+                            out = None;
+                        }
+                        let model_idle = inbox.keep.idle();
+                        if tts.is_some() && model_idle.is_some_and(|d| idle >= d) {
+                            unload(&mut tts);
+                        }
+                        let mut wait = out.as_ref().map(|_| OUT_IDLE.saturating_sub(idle));
+                        if let (Some(_), Some(d)) = (&tts, model_idle) {
+                            let d = d.saturating_sub(idle);
+                            wait = Some(wait.map_or(d, |w| w.min(d)));
+                        }
+                        match wait {
+                            Some(w) => inbox.rx.recv_timeout(w),
+                            None => inbox.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                        }
+                    }
                 };
+                let msg = match msg {
+                    Ok(m) => match inbox.file(m) {
+                        Some(m) => Ok(m),
+                        None => continue, // a setting or unload: acted on at the top
+                    },
+                    Err(e) => Err(e),
+                };
+                used = matches!(msg, Ok(Msg::Press(_) | Msg::Text(_)));
                 let voice = match msg {
                     Ok(Msg::Press(v)) => {
                         press = true;
@@ -262,13 +349,7 @@ fn reader(mut inbox: Inbox, report: impl Fn(&str, &str), done: impl Fn()) {
                         let _ = j.reply.send(r);
                         continue;
                     }
-                    Err(RecvTimeoutError::Timeout) => {
-                        out = None;
-                        if tts.take().is_some() {
-                            println!("tts: model unloaded");
-                        }
-                        continue;
-                    }
+                    Ok(_) | Err(RecvTimeoutError::Timeout) => continue, // a timer: acted on at the top
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
                 inbox.pressed(); // presses queued meanwhile
