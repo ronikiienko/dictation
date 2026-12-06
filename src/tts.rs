@@ -423,6 +423,28 @@ impl<S: rodio::Source> rodio::Source for Metered<S> {
 
 /// Load a downloaded voice model.
 fn load(voice: &Voice) -> Result<ptts::synth::Synth, String> {
+    // One thread for the voice: xn (ptts's tensor library) then starts no workers and runs everything on this thread
+    // (the reader). Measured on a 6-core Ryzen (346 chars, 19.4 s of audio): 1 thread 5.6-6.2 s (~3.3x real time,
+    // still well ahead of playback), 4 threads 2.8-3.9 s, all 12 threads 4.3-6.5 s, and those took every core from
+    // the status window and the desktop while a read was made. xn sizes its pool from RAYON_NUM_THREADS once, at its
+    // first operation (in this load): set for that only. The app's own rayon pool (dictation on the CPU) is built
+    // before, at full width, so it doesn't see it.
+    static ONE_THREAD: std::sync::Once = std::sync::Once::new();
+    let mut r = None;
+    ONE_THREAD.call_once(|| {
+        let _ = rayon::current_num_threads(); // builds the app's global rayon pool now, if not yet
+        let before = std::env::var_os("RAYON_NUM_THREADS");
+        unsafe { std::env::set_var("RAYON_NUM_THREADS", "1") };
+        r = Some(load_model(voice));
+        match before {
+            Some(v) => unsafe { std::env::set_var("RAYON_NUM_THREADS", v) },
+            None => unsafe { std::env::remove_var("RAYON_NUM_THREADS") },
+        }
+    });
+    r.unwrap_or_else(|| load_model(voice))
+}
+
+fn load_model(voice: &Voice) -> Result<ptts::synth::Synth, String> {
     use ptts::checkpoint::{Checkpoint, ResolveOptions};
     use ptts::synth::{DeviceKind, Quant};
     let dir = voice.folder();
