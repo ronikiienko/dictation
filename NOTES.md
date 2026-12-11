@@ -1999,3 +1999,44 @@ dependency on both (it was in Cargo.lock already, so the kernel cache key didn't
   random, test days and reference takes out; not sent anywhere), scribe.py, speaker.py; outputs in .cache/ft/.
 - **Next**: Mac chat context (only previous/next message per take, extracted on the Mac); labels = Parakeet text +
   context fixes; fine-tune; score substitutions/word-boundary errors only (fillers ignored).
+
+### Cohere Transcribe 2 Nano (2026-12-07 to 2026-12-11, M1, experiment ended)
+
+**Decision:** keep Parakeet Ultra for dictation. Nano's Core ML encoder ran faster on the Neural Engine than on the
+M1 GPU, but the quality comparison did not justify porting the decoder or integrating the model into the app.
+Nano used the same Transformers CPU decoder in both encoder runs. A native end-to-end speed comparison was not run.
+
+- **Ten scripted English reads and readbacks, 1,371 reference words:** Nano with the revised Neural Engine encoder
+  made 58 word errors (4.23%), Nano FP32 made 57 (4.16%), and Parakeet Ultra made 67 (4.89%). References were the
+  written scripts, so reading slips could count as errors.
+- **34 separate hand-corrected dictation takes, 928 reference words:** Parakeet Ultra on the Neural Engine made
+  56 errors (6.03%), Nano on the Neural Engine made 96 (10.34%), and Nano on the GPU made 97 (10.45%). Removing
+  common fillers and immediate repeats on both sides left 870 reference words and 48, 59, and 61 errors
+  respectively (5.52%, 6.78%, 7.01%). Word error rate used minimum word edit distance divided by the total reference
+  word count. Nano's two backends produced identical text on 32 of the 34 takes. The remaining quality gap to
+  Parakeet included omitted words, similar-sounding substitutions, and errors on names and technical terms.
+- **Ten additional uncorrected dictation takes, 45–100 s each:** a transcript-only review favored Parakeet overall
+  for wording that fit the surrounding context. Nano sometimes had better punctuation or technical-term consistency.
+  No word error rate was computed for this set.
+
+**Encoder experiment:** fixed 35 s Core ML windows. Rescaling each RMSNorm row before squaring avoided FP16
+overflow. An equivalent tanh formula for SiLU and the convolution gates reduced drift in the Neural Engine
+export. The gap was largely backend-dependent: the original FP16 export on GPU had 0.32% median relative tensor
+error against PyTorch FP32, versus 8.62% on the Neural Engine. An isolated SiLU test showed the next convolution's
+error falling from 1.26% to about 0.10% with the rewrite. Folding BatchNorm in FP32 barely helped. Splitting the
+encoder showed that the subsampler and early Conformer blocks account for most of the backend gap. Later blocks
+could amplify differences in their input. The remaining drift was not fully explained.
+
+| Revised FP16 encoder path | Median warm time per 35 s | Median / worst tensor difference versus FP16 GPU |
+|---|---:|---:|
+| Neural Engine | 110 ms | 6.79% / 12.66% |
+| GPU subsampler, Neural Engine blocks | 107 ms | 2.10% / 8.67% |
+| GPU subsampler and first 6 blocks | 143 ms | 0.93% / 3.07% |
+| GPU subsampler and first 12 blocks | 178 ms | 0.82% / 0.98% |
+| GPU | 250 ms | reference |
+
+The six- and twelve-block splits matched the GPU transcripts on all ten scripted takes, at 57 word errors each.
+On those takes, the revised all-Neural-Engine export also produced the same transcripts as the original Neural
+Engine export. Reducing encoder drift did not resolve the dictation quality gap. The large model downloads,
+Core ML exports, tensor dumps, and dedicated venv were removed after the benchmark. Experiment scripts and small
+results were kept locally under ignored `.cache/tmp/cohere/`.
