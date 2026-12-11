@@ -40,7 +40,7 @@ pub fn get(cfg: &Config) -> Value {
     if cfg!(gpu) {
         choices["gpu"] = json!({"values": gpus, "note": "\"\" = automatic (the fastest)"});
     }
-    if cfg!(target_os = "macos") {
+    if cfg!(all(tts, target_os = "macos")) {
         choices["speak_shortcut"] = json!("reads the selected text aloud, e.g. \"Ctrl+Alt+R\"; \"\" = off");
     }
     #[cfg(tts)]
@@ -58,20 +58,30 @@ pub fn get(cfg: &Config) -> Value {
     json!({"settings": settings(cfg), "choices": choices})
 }
 
-/// The settings as JSON (config.toml's keys; on Linux without `shortcut`: that's in the desktop's settings).
+/// The settings exposed by the running app.
 fn settings(cfg: &Config) -> Value {
     let mut v = serde_json::to_value(cfg).expect("config as json");
+    let fields = v.as_object_mut().expect("config fields");
     if cfg!(target_os = "linux") {
-        v.as_object_mut().map(|o| o.remove("shortcut"));
+        fields.remove("shortcut");
+    }
+    if !cfg!(all(tts, target_os = "macos")) {
+        fields.remove("speak_shortcut");
+    }
+    if !cfg!(tts) {
+        fields.remove("speak_model");
+        fields.remove("speak_keep_loaded");
     }
     v
 }
 
 /// `cfg` with `key` set to `value`, or why not. A change of model or processor restarts the running app.
 pub fn set(cfg: &Config, key: &str, value: &str) -> Result<Config, String> {
-    let mut v = settings(cfg);
-    let keys: Vec<String> = v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-    let old = v.get(key).ok_or_else(|| format!("unknown setting \"{key}\"; settings: {}", keys.join(", ")))?;
+    let visible = settings(cfg);
+    let old = visible.get(key).ok_or_else(|| {
+        let keys = visible.as_object().expect("config fields").keys().cloned().collect::<Vec<_>>();
+        format!("unknown setting \"{key}\"; settings: {}", keys.join(", "))
+    })?;
     let new = match old {
         Value::Bool(_) => match value {
             "true" | "on" | "yes" | "1" => Value::Bool(true),
@@ -80,6 +90,8 @@ pub fn set(cfg: &Config, key: &str, value: &str) -> Result<Config, String> {
         },
         _ => Value::String(value.to_string()),
     };
+    // Updating a visible setting must preserve saved settings for disabled features.
+    let mut v = serde_json::to_value(cfg).expect("config as json");
     v[key] = new;
     let mut c: Config = serde_json::from_value(v).map_err(|e| {
         // An enum value out of its list: serde says which ones it expected.

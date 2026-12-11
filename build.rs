@@ -26,7 +26,7 @@ fn main() {
     }
     // `cfg(tts)`: read aloud and voicing files (src/tts.rs), macOS and Linux (not Windows yet).
     println!("cargo::rustc-check-cfg=cfg(tts)");
-    if os == "macos" || os == "linux" {
+    if cfg!(feature = "tts") && (os == "macos" || os == "linux") {
         println!("cargo:rustc-cfg=tts");
     }
 }

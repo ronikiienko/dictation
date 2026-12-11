@@ -114,7 +114,7 @@ impl Config {
     /// One key for both shortcuts: the one just set (compared with `before`) keeps it, the other is cleared.
     /// -> a note saying which was cleared.
     pub fn free_moved_key(&mut self, before: &Config) -> Option<String> {
-        if self.shortcut.is_empty() || self.shortcut != self.speak_shortcut {
+        if !cfg!(tts) || self.shortcut.is_empty() || self.shortcut != self.speak_shortcut {
             return None;
         }
         let key = self.shortcut.clone();

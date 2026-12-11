@@ -677,7 +677,7 @@ impl tray::Model for Tray {
         let _ = self.tx.send(Ev::ShortcutUp(Instant::now()));
     }
     fn speak_hotkey(&self) -> String {
-        if cfg!(target_os = "macos") { self.cfg.speak_shortcut.clone() } else { String::new() }
+        if cfg!(all(tts, target_os = "macos")) { self.cfg.speak_shortcut.clone() } else { String::new() }
     }
     fn speak_pressed(&self) {
         let _ = self.tx.send(Ev::Speak);
@@ -967,6 +967,7 @@ async fn shortcut_task(tx: mpsc::UnboundedSender<Ev>, mut configure: mpsc::Unbou
     let session = gs.create_session(Default::default()).await?;
     let wanted = [
         NewShortcut::new("toggle", "Start / stop dictation").preferred_trigger("LOGO+y"),
+        #[cfg(tts)]
         NewShortcut::new("speak", "Read the selected text aloud").preferred_trigger("CTRL+ALT+r"),
     ];
     let bound = gs.bind_shortcuts(&session, &wanted, None, Default::default()).await?.response()?;
@@ -975,7 +976,9 @@ async fn shortcut_task(tx: mpsc::UnboundedSender<Ev>, mut configure: mpsc::Unbou
     };
     let tell = |s: &[Shortcut]| {
         let _ = tx.send(Ev::Shortcut(describe(s, "toggle")));
-        let _ = tx.send(Ev::SpeakShortcut(describe(s, "speak")));
+        if cfg!(tts) {
+            let _ = tx.send(Ev::SpeakShortcut(describe(s, "speak")));
+        }
     };
     tell(bound.shortcuts());
     let mut activated = gs.receive_activated().await?;
@@ -985,7 +988,7 @@ async fn shortcut_task(tx: mpsc::UnboundedSender<Ev>, mut configure: mpsc::Unbou
         tokio::select! {
             Some(a) = activated.next() => match a.shortcut_id() {
                 "toggle" => { let _ = tx.send(Ev::ShortcutDown(Instant::now())); }
-                "speak" => { let _ = tx.send(Ev::Speak); }
+                "speak" if cfg!(tts) => { let _ = tx.send(Ev::Speak); }
                 _ => {}
             },
             Some(d) = deactivated.next() => if d.shortcut_id() == "toggle" { let _ = tx.send(Ev::ShortcutUp(Instant::now())); },
@@ -1096,7 +1099,7 @@ async fn socket_task(tx: mpsc::UnboundedSender<Ev>, status: tokio::sync::watch::
                     .to_string())
                 }
                 // "voice-wav <path>" / "voice-opus <path>" -> the audio written next to the text file -> {"file": ...}
-                l if l.starts_with("voice-wav ") || l.starts_with("voice-opus ") => {
+                l if cfg!(tts) && (l.starts_with("voice-wav ") || l.starts_with("voice-opus ")) => {
                     let (cmd, path) = l.split_once(' ').unwrap();
                     let (opus, path) = (cmd == "voice-opus", std::path::PathBuf::from(path));
                     let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());

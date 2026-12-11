@@ -80,6 +80,7 @@ fn transcribe(files: &[&str], srt: bool) -> Result<(), String> {
 
 /// Voice text files with the read-aloud model: each one's audio written next to it (WAV, or Opus), its path printed.
 /// The running app does the work (like the tray's "Voice a file"), one file at a time.
+#[cfg(tts)]
 fn voice(files: &[&str], opus: bool) -> Result<(), String> {
     let mut failed = false;
     for f in files {
@@ -237,10 +238,6 @@ usage:
                                  mp4, mov, mkv, webm (the sound track). Progress and errors go to stderr, the text
                                  to stdout.
   dictation transcribe --srt <file>...   the same as subtitles (.srt) with timings
-  dictation voice <file>...      macOS, Linux: read text files aloud into audio files with the read-aloud voice model,
-                                 each one's .wav written next to it (\" (2)\" added if the name is taken), its path
-                                 printed
-  dictation voice --opus <file>...   the same as Opus (.opus; ~8x smaller, QuickTime can't play it)
   dictation toggle               start / stop a take in the running app (for a custom shortcut)
 
 controlling the running app (replies are JSON on stdout; errors on stderr with exit code 1):
@@ -251,7 +248,7 @@ controlling the running app (replies are JSON on stdout; errors on stderr with e
   dictation stop                 stop the take, wait for its text and print it (the app also pastes or copies
                                  it, as set in `output`)
   dictation stop --no-wait       stop the take, print the status at once (the text: `status`, last_text)
-  dictation stop --keep          stop transcribing or voicing a file and save the part done (`stop` alone: nothing)
+  dictation stop --keep          stop the file job and save the part done (`stop` alone: nothing)
   dictation unload               free the model's memory now (it loads again with the next take, ~1 s)
   dictation download             download the model if it isn't there yet (progress: `status`)
   dictation get [<key>]          every setting with its possible values, or one setting's value
@@ -264,6 +261,15 @@ controlling the running app (replies are JSON on stdout; errors on stderr with e
 
 The model is downloaded by the tray app on its first start; settings are in its tray menu (or `get`/`set`).
 ";
+
+#[cfg(tts)]
+const VOICE_HELP: &str = "
+
+  dictation voice <file>...        read text files aloud into .wav files next to them and print their paths
+  dictation voice --opus <file>... the same as Opus (.opus)
+";
+#[cfg(not(tts))]
+const VOICE_HELP: &str = "";
 
 /// Windows: the app is a GUI program (no console window next to the tray), which also means it has no console when
 /// run from a terminal: printed text went nowhere unless piped. With arguments (a command, not the tray app) it uses
@@ -296,7 +302,7 @@ fn main() {
             Ok(())
         }
         ["--help" | "-h" | "help"] => {
-            print!("{HELP}");
+            print!("{HELP}{VOICE_HELP}");
             Ok(())
         }
         [cmd @ "toggle"] => match daemon::send(cmd) {
@@ -321,9 +327,11 @@ fn main() {
         ["sweep", "full"] => sweep(true).map_err(Into::into),
         ["transcribe", "--srt", files @ ..] if !files.is_empty() => transcribe(files, true).map_err(Into::into),
         ["transcribe", files @ ..] if !files.is_empty() => transcribe(files, false).map_err(Into::into),
+        #[cfg(tts)]
         ["voice", "--opus", files @ ..] if !files.is_empty() => voice(files, true).map_err(Into::into),
+        #[cfg(tts)]
         ["voice", files @ ..] if !files.is_empty() => voice(files, false).map_err(Into::into),
-        _ => Err(format!("{HELP}\n(unknown arguments: {})", args.join(" ")).into()),
+        _ => Err(format!("{HELP}{VOICE_HELP}\n(unknown arguments: {})", args.join(" ")).into()),
     };
     if let Err(e) = r {
         if !e.to_string().is_empty() {

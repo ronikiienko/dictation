@@ -9,6 +9,8 @@ license = "MIT OR Apache-2.0"
 # one-time optimization. `--no-default-features` builds without it. No effect on macOS (no GPU path there).
 default = ["autotune"]
 autotune = ["burn/autotune"]
+# Read Aloud and Voice a File are hidden in default builds.
+tts = ["dep:ptts"]
 
 [dependencies]
 bytemuck = "1"
@@ -56,7 +58,7 @@ buildid = { version = "1.1.0", features = ["buildid-custom-inject"] } # see lib.
 # Read selection aloud and voicing files (src/tts.rs, macOS and Linux; build.rs `cfg(tts)`): Phonon 31m
 # text-to-speech, CPU q8.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-ptts = { version = "0.7.1", default-features = false, features = ["hf"] }
+ptts = { version = "0.7.1", optional = true, default-features = false, features = ["hf"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Parakeet Ultra's encoder on the Neural Engine (src/asr/ane.rs, CoreML). Only the features used.
